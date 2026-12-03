@@ -1,0 +1,89 @@
+name: CI
+
+# Self-check of pdd-kit on its own reference example (examples/quota-guard):
+#   checks  Verus-free half: both self-tests, the static gates, the S2C guard, and a plain
+#           cargo fmt / clippy / test with no Verus anywhere on the machine (the hybrid strategy).
+#   verus   pinned, SHA-256-verified Verus: full verification, mutation non-vacuity (100 % kill,
+#           0 rlimit-only), Z3 seed stability (1..20) and the PDD receipt as an artifact.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  EXAMPLE: examples/quota-guard
+  PDD_CONFIG: examples/quota-guard/docs/pdd/pdd-kit.json
+
+jobs:
+  checks:
+    name: checks (no Verus)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: examples/quota-guard
+      - name: No Verus on this runner
+        run: |
+          if command -v verus >/dev/null 2>&1; then echo "verus unexpectedly on PATH"; exit 1; fi
+      - name: pdd-check self-test
+        run: python3 scripts/pdd-check.py --self-test
+      - name: pdd-s2c-guard self-test
+        run: python3 scripts/pdd-s2c-guard.py --self-test
+      - name: Static gates (manifest lockstep + anti-cheat)
+        run: python3 scripts/pdd-check.py --config "$PDD_CONFIG"
+      - name: S2C wrapper purity
+        run: python3 scripts/pdd-s2c-guard.py --config "$PDD_CONFIG" --check
+      - name: shellcheck the installer
+        run: shellcheck --severity=warning scripts/pdd-install-verus.sh
+      - name: cargo fmt
+        working-directory: ${{ env.EXAMPLE }}
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        working-directory: ${{ env.EXAMPLE }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test
+        working-directory: ${{ env.EXAMPLE }}
+        run: cargo test --locked
+
+  verus:
+    name: verus (verify + mutations + seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pdd-verus
+          key: pdd-verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/verus-toolchain.json') }}
+      - name: Install the pinned Verus release (SHA-256 verified; default toolchain untouched)
+        run: echo "PDD_VERUS_BIN=$(scripts/pdd-install-verus.sh)" >> "$GITHUB_ENV"
+      - name: Verify, mutation non-vacuity, Z3 seeds 1..20 and receipt
+        run: >-
+          python3 scripts/pdd-check.py --config "$PDD_CONFIG"
+          --verify --mutations --seeds 20 --receipt pdd-receipt.md
+      - name: PDD receipt
+        if: always() && hashFiles('pdd-receipt.md') != ''
+        run: cat pdd-receipt.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('pdd-receipt.md') != ''
+        with:
+          name: pdd-receipt
+          path: pdd-receipt.md
+          if-no-files-found: error

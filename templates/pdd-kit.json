@@ -1,0 +1,23 @@
+{
+  "_comment": "pdd-kit config. Copy to `pdd-kit.json` or `docs/pdd/pdd-kit.json` in your repository. Keys starting with `_` are comments; any other unknown key is an error.",
+  "_root": "Optional. Project root, relative to THIS file. Omit it to use the current directory (or --root). All paths below are relative to the root.",
+  "root": "../..",
+  "_name": "Optional. Name shown in the PDD receipt; defaults to the last component of crate_dir.",
+  "name": "my-verified",
+  "_crate_dir": "Required. The Verus kernel crate: `vstd = \"=<vstd_version>\"` as its only dependency, `#![forbid(unsafe_code)]` in src/lib.rs.",
+  "crate_dir": "crates/my-verified",
+  "_lockfile": "Required. The Cargo.lock that must lock exactly the pinned vstd.",
+  "lockfile": "Cargo.lock",
+  "_mutants_dir": "Required. Directory of declarative mutant files (*.json), see templates/mutants.example.json.",
+  "mutants_dir": "docs/pdd/mutants",
+  "_intent_glob": "Required. Human-approved intent artifacts listed in the receipt (files named *TEMPLATE* are ignored).",
+  "intent_glob": "docs/pdd/INTENT-*.md",
+  "_tcb_doc": "Required. The trusted-computing-base registry referenced by the receipt.",
+  "tcb_doc": "docs/proofs/tcb-axioms.md",
+  "_s2c_config": "Optional. pdd-s2c-guard config; lets `pdd-s2c-guard.py --config <this file>` find it.",
+  "s2c_config": "docs/pdd/s2c-wrappers.json",
+  "_toolchain": "Optional. Defaults to verus-toolchain.json next to pdd-check.py.",
+  "_installer": "Optional. Defaults to pdd-install-verus.sh next to pdd-check.py.",
+  "_min_verified": "Required. Lower bound on Verus' verified count; a function silently dropped from verification lowers the count and fails the gate. Set it to the current count.",
+  "min_verified": 1
+}

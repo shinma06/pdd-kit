@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "kernel": "my_kernel",
+  "_comment": "One mutant = one deliberate bug. `find` must match exactly once in `file` (relative to the kernel crate's src/). `witness` names the function whose proof must fail (exactly one definition in that file; a unique substring for `--verify-function`). `kind` is exec | contract | overclaim; contract and overclaim mutants require a caller-facing witness (a `lemma_*_result` / `example_*` theorem). A mutant killed only by an rlimit, a compile error, or a surviving witness fails the gate.",
+  "mutants": [
+    {
+      "id": "my-kernel-off-by-one",
+      "kind": "exec",
+      "file": "my_kernel.rs",
+      "find": "if x > limit {",
+      "replace": "if x >= limit {",
+      "why": "Boundary: a value equal to the limit is legal (I-1).",
+      "witness": "check_limit"
+    },
+    {
+      "id": "my-kernel-contract-drop-clause",
+      "kind": "contract",
+      "file": "my_kernel.rs",
+      "find": "        &&& r <= limit\n",
+      "replace": "        &&& true\n",
+      "why": "Weakens the contract; the exec code still verifies, only the caller-facing theorem catches it (I-2).",
+      "witness": "lemma_check_limit_result"
+    },
+    {
+      "id": "my-kernel-overclaim",
+      "kind": "overclaim",
+      "file": "my_kernel.rs",
+      "find": "        r <= limit,",
+      "replace": "        r < limit,",
+      "why": "Over-claim probe: the theorem must not prove more than is true (r == limit is reachable).",
+      "witness": "lemma_check_limit_result"
+    }
+  ]
+}

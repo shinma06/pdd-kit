@@ -1,0 +1,22 @@
+{
+  "_comment": "pdd-s2c-guard config. Wrapper paths are relative to `root` (relative to this file; omit to use the current directory). Patterns are Python regexes over each wrapper's production view (comments, literal text and #[cfg(test)]/#[cfg(kani)] items removed). Every forbidden pattern needs at least one snippet; --self-test proves each snippet is caught in production code and ignored in comments, strings and test code.",
+  "root": "../..",
+  "kernel_crate": "my_verified",
+  "patterns": {
+    "limit-comparison": {
+      "why": "Comparing against the limit is the kernel's decision.",
+      "regex": "\\blimit\\w*\\b[\\s)]*[<>]=?|(?<=\\s)[<>]=?\\s*[(&\\s]*(?:\\w+\\s*\\.\\s*)*limit\\w*\\b",
+      "snippets": ["x > self.limit", "(self.limit)\n<= x"]
+    }
+  },
+  "wrappers": {
+    "crates/my-app/src/adapter.rs": {
+      "kernel_module": "my_kernel",
+      "forbidden_patterns": ["limit-comparison"],
+      "required_entries": [["check", "check_limit"]],
+      "exempt_functions": [],
+      "allowed_snippets": ["my_kernel::check_limit(x, self.limit)"],
+      "self_test_snippets": {"limit-comparison": ["x.cmp(&self.limit) == Ordering::Greater && x > limit"]}
+    }
+  }
+}
