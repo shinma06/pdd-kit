@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "kernel": "my_kernel",
-  "_comment": "One mutant = one deliberate bug. `find` must match exactly once in `file` (relative to the kernel crate's src/). `witness` names the function whose proof must fail (exactly one definition in that file; a unique substring for `--verify-function`). `kind` is exec | contract | overclaim; contract and overclaim mutants require a caller-facing witness (a `lemma_*_result` / `example_*` theorem). A mutant killed only by an rlimit, a compile error, or a surviving witness fails the gate.",
+  "_comment": "One mutant = one deliberate bug. `find` must match exactly once in `file` (relative to the kernel crate's src/). `witness` names the function whose proof must fail (exactly one definition in that file; matched to the exact Verus function result). `kind` is exec | contract | overclaim; contract and overclaim mutants require a caller-facing witness (a `lemma_*_result` / `example_*` theorem). A mutant killed only by an rlimit, a compile error, or a surviving witness fails the gate.",
   "mutants": [
     {
       "id": "my-kernel-off-by-one",

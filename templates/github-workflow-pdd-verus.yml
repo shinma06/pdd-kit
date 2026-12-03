@@ -1,75 +1,10 @@
-# Drop-in GitHub Actions workflow for a repository that vendors pdd-kit.
-# Copy to `.github/workflows/pdd-verus.yml` and adjust the three env values below:
-#   PDD_KIT     directory holding pdd-check.py, pdd-s2c-guard.py, pdd-install-verus.sh and
-#               verus-toolchain.json (e.g. a vendored copy or a git submodule of pdd-kit/scripts)
-#   PDD_CONFIG  your pdd-kit.json
-#   WORKSPACE   directory of the Cargo workspace that contains the kernel crate
 name: PDD Verus
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-
-concurrency:
-  group: pdd-verus-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+on: [push, pull_request]
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  PDD_KIT: tools/pdd-kit
-  PDD_CONFIG: docs/pdd/pdd-kit.json
-  WORKSPACE: .
-
 jobs:
-  pdd-static:
-    name: pdd static gates (no Verus)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Anti-cheat and mutation-classification self-test
-        run: python3 "$PDD_KIT/pdd-check.py" --config "$PDD_CONFIG" --self-test
-      - name: S2C guard self-test
-        run: python3 "$PDD_KIT/pdd-s2c-guard.py" --config "$PDD_CONFIG" --self-test
-      - name: Manifest lockstep + static anti-cheat
-        run: python3 "$PDD_KIT/pdd-check.py" --config "$PDD_CONFIG"
-      - name: S2C wrapper purity
-        run: python3 "$PDD_KIT/pdd-s2c-guard.py" --config "$PDD_CONFIG" --check
-      - name: Plain cargo test (the verus! macro erases ghost code; no Verus needed)
-        working-directory: ${{ env.WORKSPACE }}
-        run: cargo test --locked
-
-  pdd-verus:
-    name: pdd verify + mutations + seeds
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pdd-verus
-          key: pdd-verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/verus-toolchain.json', env.PDD_KIT)) }}
-      - name: Install the pinned Verus release (SHA-256 verified; default toolchain untouched)
-        run: echo "PDD_VERUS_BIN=$("$PDD_KIT/pdd-install-verus.sh")" >> "$GITHUB_ENV"
-      - name: Verify, mutation non-vacuity, Z3 seed stability and receipt
-        run: >-
-          python3 "$PDD_KIT/pdd-check.py" --config "$PDD_CONFIG"
-          --verify --mutations --seeds 20 --receipt pdd-receipt.md
-      - name: PDD receipt
-        if: always() && hashFiles('pdd-receipt.md') != ''
-        run: cat pdd-receipt.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && hashFiles('pdd-receipt.md') != ''
-        with:
-          name: pdd-receipt
-          path: pdd-receipt.md
+  verify:
+    uses: shinma06/pdd-kit/.github/workflows/reusable-pdd-verus.yml@v1.0.0
+    with:
+      config_path: docs/pdd/pdd-kit.json
+      s2c_config_path: docs/pdd/s2c-wrappers.json

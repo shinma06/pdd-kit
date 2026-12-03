@@ -1,0 +1,118 @@
+name: PDD Verus
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Kit config relative to the caller's repository root
+        type: string
+        required: true
+      s2c_config_path:
+        description: Wrapper config, defaulting to the s2c_config in the kit config
+        type: string
+        default: ''
+      run_s2c:
+        type: boolean
+        default: true
+      run_mutations:
+        type: boolean
+        default: true
+      seeds:
+        description: Inclusive seed range or N for 1..N (empty to disable)
+        type: string
+        default: '1..20'
+      rlimit:
+        description: Per-seed solver resource limit (empty for the Verus default)
+        type: string
+        default: '2'
+      mutation_lanes:
+        description: JSON array of matrix labels, e.g. [1,2,3,4] for four hosted runners
+        type: string
+        default: "[1]"
+      jobs:
+        description: Number of concurrent verifier processes
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.run_mutations && inputs.mutation_lanes || '[1]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the caller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: project
+          persist-credentials: false
+      - name: Resolve the called workflow's repository and commit
+        id: kit
+        env:
+          WORKFLOW_IDENTITY: ${{ toJSON(job) }}
+        shell: python
+        run: |
+          import json, os, re
+          job = json.loads(os.environ["WORKFLOW_IDENTITY"])
+          repo = job.get("workflow_repository", "")
+          sha = job.get("workflow_sha", "")
+          if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("GitHub did not supply the called workflow identity")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"repository={repo}", f"sha={sha}", sep="\n", file=output)
+      - name: Check out the exact revision providing this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.kit.outputs.repository }}
+          ref: ${{ steps.kit.outputs.sha }}
+          path: kit
+          persist-credentials: false
+      - name: Check the wrapper contracts
+        if: inputs.run_s2c && strategy.job-index == 0
+        working-directory: project
+        env:
+          CONFIG: ${{ inputs.s2c_config_path || inputs.config_path }}
+        run: |
+          python3 -I ../kit/scripts/pdd-s2c-guard.py --config "$CONFIG" --self-test
+          python3 -I ../kit/scripts/pdd-s2c-guard.py --config "$CONFIG" --check
+      - name: Cache the pinned download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pdd-verus/*/*.zip
+          key: pdd-zip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('kit/scripts/verus-toolchain.json') }}
+      - name: Verify the kernel and write the receipt
+        working-directory: project
+        shell: bash
+        env:
+          CONFIG: ${{ inputs.config_path }}
+          SEEDS: ${{ inputs.seeds }}
+          RLIMIT: ${{ inputs.rlimit }}
+          MUTATIONS: ${{ inputs.run_mutations }}
+          JOBS: ${{ inputs.jobs }}
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          verifier=$(../kit/scripts/pdd-install-verus.sh)
+          args=(--config "$CONFIG" --verus-bin "$verifier" --verify --jobs "$JOBS" --receipt "$RUNNER_TEMP/pdd-receipt.md")
+          if [[ "$MUTATIONS" == true ]]; then args+=(--mutations --mutation-shard "$((INDEX + 1))/$TOTAL"); fi
+          if [[ "$INDEX" == 0 && -n "$SEEDS" && "$SEEDS" != 0 ]]; then
+            args+=(--seeds "$SEEDS")
+            if [[ -n "$RLIMIT" ]]; then args+=(--rlimit "$RLIMIT"); fi
+          fi
+          python3 -I ../kit/scripts/pdd-check.py "${args[@]}"
+      - name: Summarize verification
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/pdd-receipt.md" ]]; then
+            cat "$RUNNER_TEMP/pdd-receipt.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pdd-receipt-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pdd-receipt.md
+          if-no-files-found: ignore

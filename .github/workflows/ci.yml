@@ -61,29 +61,8 @@ jobs:
         run: cargo test --locked
 
   verus:
-    name: verus (verify + mutations + seeds)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pdd-verus
-          key: pdd-verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/verus-toolchain.json') }}
-      - name: Install the pinned Verus release (SHA-256 verified; default toolchain untouched)
-        run: echo "PDD_VERUS_BIN=$(scripts/pdd-install-verus.sh)" >> "$GITHUB_ENV"
-      - name: Verify, mutation non-vacuity, Z3 seeds 1..20 and receipt
-        run: >-
-          python3 scripts/pdd-check.py --config "$PDD_CONFIG"
-          --verify --mutations --seeds 20 --receipt pdd-receipt.md
-      - name: PDD receipt
-        if: always() && hashFiles('pdd-receipt.md') != ''
-        run: cat pdd-receipt.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && hashFiles('pdd-receipt.md') != ''
-        with:
-          name: pdd-receipt
-          path: pdd-receipt.md
-          if-no-files-found: error
+    uses: ./.github/workflows/reusable-pdd-verus.yml
+    with:
+      config_path: examples/quota-guard/docs/pdd/pdd-kit.json
+      seeds: "1..20"
+      rlimit: "2"

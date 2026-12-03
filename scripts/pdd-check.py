@@ -11,12 +11,10 @@ config names another one. Gates:
   2. static anti-cheat  token-aware scan of the kernel crate for everything `verus --no-cheating`
                         does NOT block (see `scan_sources`)
   3. verification       `verus --edition=2024 --crate-type=lib --no-cheating --output-json`,
-                        optionally repeated under Z3 seeds 1..N (`--seeds N`)
-  4. mutation runner    every declarative mutant must be killed by a verification error. A mutant
-                        is first judged in the scope it names (its `witness` function, else the
-                        module of its file); only a whole-crate `--no-cheating` run can say that a
-                        mutant without a witness survived. A solver that only ran out of resources
-                        (rlimit) never counts as a kill
+                        optionally repeated under a range of Z3 seeds and a resource limit
+  4. mutation runner    check the entire mutated crate with --no-cheating; when a witness is
+                        declared, require that exact function to fail. Resource exhaustion is
+                        inconclusive. --sweep discovers additional operator mutations.
   5. receipt            Markdown summary of the run (--receipt)
 
 Gates 1 (static part) and 2 always run and need no Verus binary. `--self-test` proves that every
@@ -30,12 +28,14 @@ import argparse
 import concurrent.futures
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -46,9 +46,6 @@ CONFIG_CANDIDATES = ("pdd-kit.json", "docs/pdd/pdd-kit.json")
 BUNDLED_EXAMPLE_CONFIG = SCRIPT_DIR.parent / "examples" / "quota-guard" / "docs" / "pdd" / "pdd-kit.json"
 VERUS_BIN_ENV = "PDD_VERUS_BIN"
 VERUS_ARGS = ["--edition=2024", "--crate-type=lib", "--no-cheating", "--output-json"]
-# Verus refuses `--verify-*` together with `--no-cheating`. A scoped run can therefore only ever
-# report a kill; the baseline and every "survived" verdict of a whole-crate run keep `--no-cheating`.
-SCOPED_ARGS = ["--edition=2024", "--crate-type=lib", "--output-json"]
 RLIMIT_MARK = "resource limit (rlimit) exceeded"
 VERUS_TIMEOUT_S = 300
 MUTANT_KINDS = ("exec", "contract", "overclaim")
@@ -168,6 +165,7 @@ class Tok:
     kind: str  # ident | lifetime | num | str | char | punct
     text: str
     line: int
+    start: int = 0  # character offset in the original source
 
 
 _RAW_STR = re.compile(r'(?:br|cr|r)(#*)"')
@@ -183,6 +181,7 @@ def tokenize(src: str) -> list[Tok]:
     toks: list[Tok] = []
     i, n, line = 0, len(src), 1
     while i < n:
+        start = i
         c = src[i]
         if c == "\n":
             line += 1
@@ -209,7 +208,7 @@ def tokenize(src: str) -> list[Tok]:
             end = src.find(close, m.end())
             if end < 0:
                 raise LexError(f"unterminated raw string (line {line})")
-            toks.append(Tok("str", '""', line))
+            toks.append(Tok("str", '""', line, start))
             line += src.count("\n", i, end)
             i = end + len(close)
         elif c == '"' or (c in "bc" and src.startswith('"', i + 1)):
@@ -227,40 +226,40 @@ def tokenize(src: str) -> list[Tok]:
                 else:
                     line += src[i] == "\n"
                     i += 1
-            toks.append(Tok("str", '""', start_line))
+            toks.append(Tok("str", '""', start_line, start))
         elif c == "'" or (c == "b" and src.startswith("'", i + 1)):
             q = i if c == "'" else i + 1
             if src.startswith("\\", q + 1):
                 end = src.find("'", q + 3)
                 if end < 0:
                     raise LexError(f"unterminated char literal (line {line})")
-                toks.append(Tok("char", "''", line))
+                toks.append(Tok("char", "''", line, start))
                 i = end + 1
             elif src.startswith("'", q + 2) and not src.startswith("'", q + 1):
-                toks.append(Tok("char", "''", line))
+                toks.append(Tok("char", "''", line, start))
                 i = q + 3
             elif m := _IDENT.match(src, q + 1):
-                toks.append(Tok("lifetime", "'" + m.group(), line))
+                toks.append(Tok("lifetime", "'" + m.group(), line, start))
                 i = m.end()
             else:
-                toks.append(Tok("punct", "'", line))
+                toks.append(Tok("punct", "'", line, start))
                 i = q + 1
         elif src.startswith("r#", i) and _IDENT.match(src, i + 2):
             m = _IDENT.match(src, i + 2)
             assert m is not None
-            toks.append(Tok("ident", "r#" + m.group(), line))
+            toks.append(Tok("ident", "r#" + m.group(), line, start))
             i = m.end()
         elif m := _IDENT.match(src, i):
-            toks.append(Tok("ident", m.group(), line))
+            toks.append(Tok("ident", m.group(), line, start))
             i = m.end()
         elif m := _NUM.match(src, i):
-            toks.append(Tok("num", m.group(), line))
+            toks.append(Tok("num", m.group(), line, start))
             i = m.end()
         elif src.startswith("::", i):
-            toks.append(Tok("punct", "::", line))
+            toks.append(Tok("punct", "::", line, start))
             i += 2
         else:
-            toks.append(Tok("punct", c, line))
+            toks.append(Tok("punct", c, line, start))
             i += 1
     return toks
 
@@ -696,17 +695,17 @@ def _mod_candidates(rel: str, mod_prefix: tuple[str, ...], name: str) -> tuple[s
     return (base / f"{name}.rs").as_posix(), (base / name / "mod.rs").as_posix()
 
 
+ModuleDecl = tuple[tuple[str, ...], str]
+FileScan = tuple[list[Violation], list[ModuleDecl], list[ModuleDecl]]
+
+
 def scan_sources(sources: dict[str, str]) -> list[Violation]:
-    """Scans a crate given as {path relative to src/: source}. `lib.rs` is the crate root.
-    Only files reached exclusively via `#[cfg(test)] mod x;` from `lib.rs` are skipped; orphan
-    files or inline test submodules can never exempt a production module."""
-    if "lib.rs" not in sources:
-        return [Violation("AC-UNSAFE", "lib.rs", 1, "crate root lib.rs not found")]
+    parsed = {f: _scan_file_detail(f, src, f == "lib.rs") for f, src in sources.items()}
+    return graph_violations(parsed)
 
-    parsed: dict[str, tuple[list[Violation], list[tuple[tuple[str, ...], str]], list[tuple[tuple[str, ...], str]]]] = {}
-    for rel, src in sorted(sources.items()):
-        parsed[rel] = _scan_file_detail(rel, src, rel == "lib.rs")
 
+def module_files(parsed: dict[str, FileScan]) -> tuple[set[str], set[str]]:
+    """Subtract all production paths, even when also reachable via a test declaration."""
     prod_paths: set[str] = {"lib.rs"}
     test_only: set[str] = set()
     queue: list[str] = ["lib.rs"]
@@ -717,14 +716,14 @@ def scan_sources(sources: dict[str, str]) -> list[Violation]:
             for cand in _mod_candidates(rel, mod_prefix, name):
                 if cand not in prod_paths:
                     prod_paths.add(cand)
-                    if cand in sources:
+                    if cand in parsed:
                         queue.append(cand)
         for mod_prefix, name in test_mods:
             for cand in _mod_candidates(rel, mod_prefix, name):
                 test_only.add(cand)
 
     test_only -= prod_paths
-    test_queue = [p for p in sorted(test_only) if p in sources]
+    test_queue = [p for p in sorted(test_only) if p in parsed]
     seen_test = set(test_queue)
     while test_queue:
         rel = test_queue.pop(0)
@@ -733,13 +732,20 @@ def scan_sources(sources: dict[str, str]) -> list[Violation]:
             for cand in _mod_candidates(rel, mod_prefix, name):
                 if cand not in prod_paths and cand not in seen_test:
                     test_only.add(cand)
-                    if cand in sources:
+                    if cand in parsed:
                         seen_test.add(cand)
                         test_queue.append(cand)
 
+    return prod_paths.intersection(parsed), test_only
+
+
+def graph_violations(parsed: dict[str, FileScan]) -> list[Violation]:
+    if "lib.rs" not in parsed:
+        return [Violation("AC-UNSAFE", "lib.rs", 1, "crate root lib.rs not found")]
+    _, test_only = module_files(parsed)
     violations: list[Violation] = []
-    for rel in sorted(sources):
-        if Path(rel).as_posix() in test_only:
+    for rel in sorted(parsed):
+        if rel in test_only:
             continue
         violations.extend(parsed[rel][0])
     return violations
@@ -749,8 +755,8 @@ def load_sources(src_dir: Path) -> dict[str, str]:
     return {p.relative_to(src_dir).as_posix(): p.read_text(encoding="utf-8") for p in sorted(src_dir.rglob("*.rs"))}
 
 
-def check_anticheat(cfg: Config) -> list[Violation]:
-    violations = scan_sources(load_sources(cfg.src_dir))
+def check_anticheat(cfg: Config, sources: dict[str, str] | None = None) -> list[Violation]:
+    violations = scan_sources(load_sources(cfg.src_dir) if sources is None else sources)
     for name in ("build.rs",):
         if (cfg.crate_dir / name).exists():
             violations.append(Violation("AC-PATH", name, 1, "a build script can generate unscanned code"))
@@ -824,6 +830,12 @@ class VerusRun:
     headline: str = ""
     seconds: float = 0.0
     entire_crate: bool = True
+    functions: dict[str, bool] = dataclasses.field(default_factory=dict)
+    resource_limited: bool = False
+    timeouts: tuple[str | None, ...] = ()
+    function_modules: dict[str, str] = dataclasses.field(default_factory=dict)
+    module_smt_ms: dict[str, int] = dataclasses.field(default_factory=dict)
+    slowest_function: tuple[int, str] = (0, "")  # microseconds, Rust def-path
 
 
 def parse_verus_json(stdout: str) -> dict | None:
@@ -831,54 +843,85 @@ def parse_verus_json(stdout: str) -> dict | None:
     if start < 0:
         return None
     try:
-        return json.JSONDecoder().raw_decode(stdout[start:])[0]
+        value = json.JSONDecoder().raw_decode(stdout[start:])[0]
+        return value if isinstance(value, dict) else None
     except ValueError:
         return None
 
 
-def classify_run(rc: int, data: dict | None, stderr: str, scoped: bool = False) -> VerusRun:
-    """`verification-error` = Verus ran the SMT solver and found a failing obligation. Anything
-    that stops earlier (syntax, resolution, types) is a `compile-error`, never a kill. A solver
-    that only ran out of resources proved nothing either way (`resource-limit`). Only a `scoped`
-    run may succeed without covering the entire crate."""
-    found = [ln.strip() for ln in stderr.splitlines() if ln.startswith("error") and "aborting due to" not in ln]
-    proved_false = [ln for ln in found if RLIMIT_MARK not in ln]
-    headline = next(iter(proved_false or found), "")
-    if data is None or "verification-results" not in data:
-        return VerusRun("tool-error", rc, headline=headline or stderr.strip()[:200])
-    vr = data["verification-results"]
-    times = data.get("times-ms", {})
-    run = VerusRun(
-        "verified", rc, verified=int(vr.get("verified", 0)), errors=int(vr.get("errors", 0)),
-        total_ms=int(times.get("total", 0)), smt_ms=int(times.get("smt", {}).get("total", 0)),
-        headline=headline, entire_crate=vr.get("is-verifying-entire-crate") is True,
-    )
-    # A `--verify-*` run prints no `success` field. Its scope verified when Verus checked at least
-    # one function, met no error of any kind and exited cleanly.
-    scope_verified = (scoped and "success" not in vr and run.verified > 0
-                      and vr.get("encountered-error") is False and vr.get("encountered-vir-error") is False)
-    if (vr.get("success") is True or scope_verified) and run.errors == 0 and rc == 0:
-        if not run.entire_crate and not scoped:
-            run.outcome, run.headline = "tool-error", "Verus did not verify the entire crate"
+def timeout_function(diag: dict) -> str | None:
+    """Verus anchors a function-body timeout to the function signature. Only trust
+    a literal declaration in the primary span; other queries remain unattributed."""
+    if not diag["message"].startswith("function body check: " + RLIMIT_MARK):
+        return None
+    primary = [s for s in diag.get("spans", []) if s.get("is_primary")]
+    if len(primary) != 1 or primary[0].get("expansion"):
+        return None
+    excerpt = "\n".join(line["text"][line["highlight_start"] - 1:line["highlight_end"] - 1]
+                        for line in primary[0].get("text", []))
+    m = re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:proof|spec|exec|open|closed|const|unsafe)\s+)*"
+                 r"fn\s+(?:r#)?([A-Za-z_]\w*)\s*[<(]", excerpt)
+    return m[1] if m else None
+
+
+def classify_run(rc: int, data: dict | None, stderr: str) -> VerusRun:
+    """Use the pinned verifier's whole-crate summary AND structured Rust diagnostics."""
+    diagnostics = []
+    for line in stderr.splitlines():
+        try:
+            diag = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(diag, dict) and diag.get("level") == "error" and not diag["message"].startswith("aborting due to"):
+            diagnostics.append(diag)
+    messages = [d["message"] for d in diagnostics]
+    head = next(iter(messages), "" if rc == 0 else stderr.strip()[:200])
+    vr = (data or {}).get("verification-results", {})
+    times = (data or {}).get("times-ms", {})
+    smt = times.get("smt", {})
+    functions = {}
+    function_modules = {}
+    slowest = (0, "")
+    for module in smt.get("smt-run-module-times", []):
+        for f in module.get("function-breakdown") or []:
+            if f.get("def-path") and isinstance(f.get("success"), bool):
+                path = f["def-path"]
+                functions[path] = functions.get(path, True) and f["success"]
+                function_modules[path] = module["module"]
+                slowest = max(slowest, (f.get("time-micros", 0), path))
+    run = VerusRun("tool-error", rc, vr.get("verified", 0), vr.get("errors", 0),
+                   times.get("total", 0), smt.get("total", 0), head,
+                   entire_crate=vr.get("is-verifying-entire-crate") is True,
+                   functions=functions, resource_limited=any(RLIMIT_MARK in m for m in messages),
+                   timeouts=tuple(timeout_function(d) for d in diagnostics if RLIMIT_MARK in d["message"]),
+                   function_modules=function_modules, slowest_function=slowest,
+                   module_smt_ms={m["module"]: m["time"] for m in smt.get("smt-run-module-times", [])})
+    if not vr or rc not in (0, 1):
         return run
-    run.outcome = "verification-error" if run.errors > 0 else "compile-error"
-    if run.errors > 0 and found and not proved_false:
-        run.outcome = "resource-limit"
+    if vr.get("encountered-vir-error") or any(d.get("code") for d in diagnostics):
+        run.outcome = "compile-error"
+    elif not run.entire_crate:
+        run.headline = "Verus did not verify the entire crate"
+    elif rc == 0 and vr.get("success") is True and not run.errors and not diagnostics:
+        run.outcome = "verified"
+    elif rc == 1 and not run.errors:
+        run.outcome = "compile-error"
+    elif rc == 1 and run.errors and messages:
+        # An unrelated timeout cannot erase a positive counterexample. The witness
+        # gate below separately excludes timeouts attributable to its own function.
+        run.outcome = "resource-limit" if all(RLIMIT_MARK in msg for msg in messages) else "verification-error"
     return run
 
 
-def run_verus(verus: str, lib_rs: Path, cwd: Path, extra: list[str] | None = None,
-              scope: list[str] | None = None) -> VerusRun:
-    """Whole crate under `--no-cheating`, or only `scope` (`--verify-*` flags) without it."""
+def run_verus(verus: str, lib_rs: Path, cwd: Path, extra: list[str] | None = None) -> VerusRun:
     start = time.monotonic()
-    base = VERUS_ARGS if scope is None else [*SCOPED_ARGS, *scope]
     try:
-        proc = subprocess.run([verus, *base, *(extra or []), str(lib_rs)], cwd=cwd, capture_output=True,
+        proc = subprocess.run([verus, *VERUS_ARGS, "--time-expanded", "--error-format=json",
+                               *(extra or []), str(lib_rs)], cwd=cwd, capture_output=True,
                               text=True, encoding="utf-8", timeout=VERUS_TIMEOUT_S, check=False)
-    except subprocess.TimeoutExpired:
-        return VerusRun("tool-error", -1, headline=f"verus timed out after {VERUS_TIMEOUT_S}s",
-                        seconds=time.monotonic() - start)
-    run = classify_run(proc.returncode, parse_verus_json(proc.stdout), proc.stderr, scoped=scope is not None)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return VerusRun("tool-error", -1, headline=str(exc), seconds=time.monotonic() - start)
+    run = classify_run(proc.returncode, parse_verus_json(proc.stdout), proc.stderr)
     run.seconds = time.monotonic() - start
     return run
 
@@ -886,13 +929,16 @@ def run_verus(verus: str, lib_rs: Path, cwd: Path, extra: list[str] | None = Non
 def resolve_verus(cfg: Config, explicit: str | None) -> str:
     for candidate in (explicit, os.environ.get(VERUS_BIN_ENV)):
         if candidate:
-            return candidate
+            path = shutil.which(candidate)
+            if path is None:
+                raise ConfigError(f"cannot locate executable {candidate}")
+            return str(Path(path).resolve())
     proc = subprocess.run(["bash", str(cfg.installer), "--toolchain", str(cfg.toolchain)], capture_output=True,
                           text=True, encoding="utf-8", check=False)
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"pdd-check: could not resolve a verus binary (set {VERUS_BIN_ENV} or --verus-bin)")
-    return proc.stdout.strip().splitlines()[-1]
+    return str(Path(proc.stdout.strip().splitlines()[-1]).resolve())
 
 
 def z3_version(verus: str, fallback: str) -> str:
@@ -918,8 +964,11 @@ class Mutant:
     replace: str
     why: str
     source: str  # mutant file it came from
-    witness: str = ""  # function whose proof must fail; empty = judge the module of `file`
-    kind: str = ""  # exec | contract | overclaim (optional; contract and overclaim need a witness)
+    witness: str = ""  # function whose proof must fail; empty = any failure in the crate
+    kind: str = ""  # exec | contract | overclaim (spec also used for generated sweep sites)
+    offset: int | None = None  # a sweep targets an exact token, even when repeated
+    site_module: str = ""
+    site_function: str = ""
 
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -933,16 +982,6 @@ def module_path(file: str) -> str | None:
     if not parts or parts in (["lib"], ["main"]):
         return None
     return "::".join(parts)
-
-
-def mutant_scope(mutant: Mutant) -> tuple[str, list[str]] | None:
-    """Label and Verus flags of the narrowest scope in which the mutant is judged first."""
-    module = module_path(mutant.file)
-    if module is None:
-        return None
-    if mutant.witness:
-        return f"witness `{mutant.witness}`", ["--verify-only-module", module, "--verify-function", mutant.witness]
-    return f"module `{module}`", ["--verify-module", module]
 
 
 def validate_mutant_doc(doc: object, source: str, sources: dict[str, str]) -> tuple[list[Mutant], list[str]]:
@@ -1001,8 +1040,9 @@ def validate_mutant_doc(doc: object, source: str, sources: dict[str, str]) -> tu
     return mutants, errors
 
 
-def load_mutants(cfg: Config) -> tuple[list[Mutant], list[str]]:
-    sources = load_sources(cfg.src_dir)
+def load_mutants(cfg: Config, sources: dict[str, str] | None = None) -> tuple[list[Mutant], list[str]]:
+    if sources is None:
+        sources = load_sources(cfg.src_dir)
     mutants: list[Mutant] = []
     errors: list[str] = []
     files = sorted(cfg.mutants_dir.glob("*.json"))
@@ -1037,32 +1077,376 @@ def verdict_for(run: VerusRun) -> str:
     return {"verification-error": "killed", "verified": "survived", "compile-error": "invalid"}.get(run.outcome, "error")
 
 
-def run_mutant(verus: str, cfg: Config, mutant: Mutant) -> MutantResult:
-    """A verification error in any scope is a kill. A declared witness is a claim: when that
-    function still verifies, the mutant survived. Without a witness, a module that still
-    verifies proves nothing, so the whole crate decides under `--no-cheating`."""
-    with tempfile.TemporaryDirectory(prefix="pdd-mutant-") as tmp:
-        work = Path(tmp)
-        shutil.copytree(cfg.src_dir, work / "src")
-        target = work / "src" / mutant.file
-        target.write_text(target.read_text(encoding="utf-8").replace(mutant.find, mutant.replace, 1), encoding="utf-8")
-        lib_rs = work / "src" / "lib.rs"
-        scope = mutant_scope(mutant)
-        if scope is not None:
-            label, flags = scope
-            run = run_verus(verus, lib_rs, work, scope=flags)
-            if run.outcome == "verification-error" or mutant.witness:
-                if run.outcome == "verified":
-                    run.headline = f"{label} still verifies"
-                return MutantResult(mutant, verdict_for(run), run, label)
-        run = run_verus(verus, lib_rs, work)
-    return MutantResult(mutant, verdict_for(run), run)
+def judge(mutant: Mutant, run: VerusRun) -> MutantResult:
+    verdict = verdict_for(run)
+    label = "crate"
+    if mutant.witness:
+        module = module_path(mutant.file)
+        path = f"{module}::{mutant.witness}"
+        # Associated methods include their impl/type in Verus's def-path. Require one
+        # result in the exact module, so a namesake in a sibling cannot kill the witness.
+        matches = [p for p, owner in run.function_modules.items()
+                   if owner == module and p.rsplit("::", 1)[-1] == mutant.witness]
+        if run.function_modules:
+            path = matches[0] if len(matches) == 1 else ""
+        label = f"witness `{path or mutant.witness}` (whole crate)"
+        if run.outcome in ("verified", "verification-error"):
+            if path not in run.functions:
+                verdict, run.headline = "invalid", f"missing or ambiguous SMT result for {module}::{mutant.witness}"
+            elif run.functions[path]:
+                verdict, run.headline = "survived", f"{path} still verifies"
+            elif run.resource_limited and (None in run.timeouts or mutant.witness in run.timeouts):
+                verdict, run.headline = "error", f"cannot exclude resource exhaustion for {path}"
+            elif run.outcome != "verification-error":
+                verdict, run.headline = "error", "inconsistent Verus function result"
+    return MutantResult(mutant, verdict, run, label)
 
 
-def run_mutations(verus: str, cfg: Config, mutants: list[Mutant]) -> list[MutantResult]:
-    workers = max(1, min(len(mutants), os.cpu_count() or 1))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda m: run_mutant(verus, cfg, m), mutants))
+def changed_source(text: str, mutant: Mutant) -> str:
+    pos = mutant.offset
+    if pos is None:
+        if text.count(mutant.find) != 1:
+            raise ValueError(f"{mutant.id}: stale or ambiguous mutant")
+        pos = text.index(mutant.find)
+    if not text.startswith(mutant.find, pos):
+        raise ValueError(f"{mutant.id}: stale sweep site")
+    return text[:pos] + mutant.replace + text[pos + len(mutant.find):]
+
+
+def native_compiler(verus: str, cfg: Config) -> list[str]:
+    """Use the pinned distribution's vstd and rustc to check the erased Rust program.
+    Verus can stop before its final rustc pass after reporting a proof error."""
+    binary = shutil.which(verus)
+    if binary is None:
+        raise ConfigError(f"cannot locate verifier {verus}")
+    dist = Path(binary).resolve().parent
+    vstd = dist / "libvstd.rlib"
+    if not vstd.is_file():
+        raise ConfigError(f"missing {vstd.name} alongside the pinned verifier")
+    version = json.loads(cfg.toolchain.read_text(encoding="utf-8"))["rustc_version"]
+    proc = subprocess.run(["rustup", "which", "--toolchain", version, "rustc"],
+                          capture_output=True, text=True, check=False)
+    if proc.returncode:
+        raise ConfigError(f"cannot locate rustc {version}: {proc.stderr.strip()}")
+    return [proc.stdout.strip(), "--edition=2024", "--crate-type=lib", "--emit=metadata",
+            "--error-format=json", "--extern", f"vstd={vstd}", "-L", f"dependency={dist}",
+            "src/lib.rs", "-o", "mutant.rmeta"]
+
+
+def confirm_compiles(result: MutantResult, command: list[str], cwd: Path) -> MutantResult:
+    if result.run.outcome != "verification-error":
+        return result
+    try:
+        proc = subprocess.run(command, cwd=cwd, capture_output=True, text=True,
+                              encoding="utf-8", timeout=VERUS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result.verdict, result.run.outcome, result.run.headline = "error", "tool-error", str(exc)
+        return result
+    if proc.returncode:
+        messages = []
+        for line in proc.stderr.splitlines():
+            try:
+                diag = json.loads(line)
+            except ValueError:
+                continue
+            if diag.get("level") == "error":
+                messages.append(diag["message"])
+        invalid = proc.returncode == 1 and bool(messages)
+        result.verdict = "invalid" if invalid else "error"
+        result.run.outcome = "compile-error" if invalid else "tool-error"
+        result.run.headline = messages[0] if messages else f"rustc exited {proc.returncode}"
+    return result
+
+
+def mutation_shard(value: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d+)/(\d+)", value)
+    if not m or not 1 <= int(m[1]) <= int(m[2]):
+        raise argparse.ArgumentTypeError("expected INDEX/TOTAL with 1 <= INDEX <= TOTAL")
+    return int(m[1]), int(m[2])
+
+
+def partition_mutants(mutants: list[Mutant], shard: tuple[int, int]) -> list[Mutant]:
+    # All lanes validate the same ordered manifest first. Every list position belongs
+    # to exactly one lane, including when the count is not divisible by the lane count.
+    index, total = shard
+    return mutants[index - 1::total]
+
+
+def run_mutations(verus: str, cfg: Config, mutants: list[Mutant], jobs: int,
+                  mode: str, sources: dict[str, str]) -> list[MutantResult]:
+    """Fast workers reuse a private scratch tree. Neither mode narrows the proof domain."""
+    if not mutants:
+        return []
+    parsed = {f: _scan_file_detail(f, src, f == "lib.rs") for f, src in sources.items()}
+    compiler = native_compiler(verus, cfg)
+    private = threading.local()
+    workers = min(jobs, len(mutants))
+    with tempfile.TemporaryDirectory(prefix="pdd-mutants-") as tmp:
+        def worker(m: Mutant) -> MutantResult:
+            text = changed_source(sources[m.file], m)
+            try:
+                detail = _scan_file_detail(m.file, text, m.file == "lib.rs")
+                violations = graph_violations({**parsed, m.file: detail})
+            except LexError as exc:
+                return judge(m, VerusRun("compile-error", 1, headline=str(exc)))
+            if violations:
+                return judge(m, VerusRun("compile-error", 1, headline=str(violations[0])))
+            if mode == "full" or not hasattr(private, "root"):
+                work = Path(tempfile.mkdtemp(dir=tmp))
+                # Materialize the same captured source bytes for every worker.
+                write_sources(work, sources)
+                private.root = work
+            work = private.root
+            target = work / "src" / m.file
+            target.write_text(text, encoding="utf-8")
+            try:
+                extra = ["--multiple-errors", "0"] if mode == "fast" else []
+                if mode == "fast" and workers > 1:
+                    extra.extend(["--num-threads", "1"])
+                result = judge(m, run_verus(verus, Path("src/lib.rs"), work, extra))
+                if result.verdict == "error" and result.run.resource_limited:
+                    # A fresh solver per function avoids pollution by earlier (mutated)
+                    # obligations. Keep the original resource limit and all checks.
+                    first = result.run
+                    result = judge(m, run_verus(verus, Path("src/lib.rs"), work, [*extra, "-V", "spinoff-all"]))
+                    result.run.seconds += first.seconds
+                    result.scope += ", fresh solver retry"
+                return confirm_compiles(result, compiler, work)
+            finally:
+                if mode == "fast":
+                    target.write_text(sources[m.file], encoding="utf-8")
+                else:
+                    shutil.rmtree(work)
+
+        # Large source modules tend to have more expensive mutations. Keep declaration order
+        # in reports independently of scheduling order.
+        order = list(range(len(mutants)))
+        if mode == "fast":
+            order.sort(key=lambda i: len(sources[mutants[i].file]), reverse=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {i: pool.submit(worker, mutants[i]) for i in order}
+            return [futures[i].result() for i in range(len(mutants))]
+
+
+# --------------------------------------------------------------------------------------------
+# Exploratory operator sweep
+# --------------------------------------------------------------------------------------------
+
+
+# Generated operator mutations. Positions refer to the original source, never to a
+# whitespace-normalized copy. Rust's joint punctuation matters (e.g. "=>", "==>",
+# and "&&&" contain punctuation that is not a binary comparison or logical operator).
+SWAPS = {"<=": "<", "<": "<=", ">=": ">", ">": ">=", "==": "!=", "!=": "==",
+         "+": "-", "-": "+", "*": "/", "/": "*", "&&": "||", "||": "&&",
+         "+=": "-=", "-=": "+=", "*=": "/=", "/=": "*=", "0": "1", "1": "0", "2": "1"}
+JOINT = sorted(set(SWAPS) | {"<==>", "==>", "<==", "===", "!==", "=~=", "=~~=",
+                             "!~=", "!~~=", "&&&", "|||", "=>", "->", "<<", ">>",
+                             "<<=", ">>=", "..=", "..", "==", "::"}, key=len, reverse=True)
+CLAUSES = {"requires", "ensures", "recommends", "returns", "decreases", "opens_invariants", "no_unwind"}
+
+
+def sweep_tokens(source: str) -> list[Tok]:
+    original = tokenize(source)
+    tokens = []
+    i = 0
+    while i < len(original):
+        t = original[i]
+        if t.kind == "punct" and len(t.text) == 1:
+            for op in JOINT:
+                if len(op) > 1 and source.startswith(op, t.start) and all(
+                    i + k < len(original) and original[i + k].start == t.start + k
+                    and original[i + k].text == c for k, c in enumerate(op)
+                ):
+                    t = dataclasses.replace(t, text=op)
+                    i += len(op) - 1
+                    break
+        tokens.append(t)
+        i += 1
+    return tokens
+
+
+SPEC_CLAUSES = {"requires", "ensures", "recommends", "returns"}
+ITEM_START = {"#", "pub", "fn", "spec", "proof", "exec", "open", "closed", "broadcast", "const",
+              "struct", "enum", "impl", "trait", "type", "use", "mod", "global", "unsafe", "extern",
+              "async", "static", "uninterp", "}", ";"}
+LOOP_CLAUSES = {"invariant", "invariant_except_break", "invariant_ensures", "decreases"}
+BOUNDARY_INT = re.compile(r"([012])(_?(?:u|i)(?:8|16|32|64|128|size))?")
+
+
+class SweepParser:
+    """Find expression tokens within Verus function bodies and contracts. Delimiter
+    pairs let the scanner jump over entire proof blocks, attributes and type arguments."""
+
+    def __init__(self, file: str, source: str, kinds: set[str]):
+        self.file = file
+        self.source = source
+        self.kinds = kinds
+        self.tokens = sweep_tokens(source)
+        self.words = texts(self.tokens)
+        self.sites: list[Mutant] = []
+        self.modules = {module_path(file) or ""}
+        self.close: dict[int, int] = {}
+        self.open: dict[int, int] = {}
+        stack = []
+        for i, tok in enumerate(self.tokens):
+            if tok.text in _OPEN:
+                stack.append(i)
+            elif tok.text in _CLOSE:
+                if not stack or _OPEN[self.words[stack[-1]]] != tok.text:
+                    raise LexError(f"{file}:{tok.line}: unbalanced delimiter")
+                start = stack.pop()
+                self.close[start] = i
+                self.open[i] = start
+        if stack:
+            raise LexError(f"{file}: unclosed delimiter")
+
+    def following(self, i: int) -> int:
+        return self.close.get(i, i) + 1
+
+    def proof_statement_end(self, i: int, end: int) -> int:
+        by = False
+        while i < end and self.words[i] not in (";", "}"):
+            word = self.words[i]
+            by |= word == "by"
+            i = self.following(i)
+            if by and word == "{":
+                break
+        return i
+
+    def loop_body(self, i: int, end: int) -> int:
+        # A braced predicate inside an invariant can precede another clause,
+        # operator, comma, else branch, or the actual loop body.
+        continuations = LOOP_CLAUSES | set(JOINT) | {"else", ",", "{", ")", "]"}
+        while i < end:
+            after = self.following(i)
+            if self.words[i] == "{" and (after >= end or self.words[after] not in continuations):
+                break
+            i = after
+        return i
+
+    def after_generic_args(self, i: int, end: int) -> int:
+        depth = 1
+        i += 1
+        while i < end and depth > 0:
+            depth += {"<": 1, ">": -1, ">>": -2}.get(self.words[i], 0)
+            i = self.following(i)
+        return i
+
+    def replacement(self, i: int, end: int) -> str | None:
+        tok = self.tokens[i]
+        prev = self.tokens[i - 1] if i else tok
+        if tok.kind == "num":
+            literal = BOUNDARY_INT.fullmatch(tok.text)
+            fractional = self.words[i + 1:i + 2] == ["."] and i + 2 < end and self.tokens[i + 2].kind == "num"
+            if not literal or fractional or prev.text == ".":
+                return None
+            return SWAPS[literal[1]] + (literal[2] or "")
+        if tok.text in ("*", "-", "||", "&&", "<", ">"):
+            left_operand = prev.kind in ("ident", "num", "char", "str") or prev.text in (")", "]", "}", "@", "?")
+            if not left_operand or prev.text in ("return", "let", "move", "as", "if", "while", "match"):
+                return None
+            if i + 1 >= end or self.words[i + 1] in ("::", ",", ")", ";"):
+                return None
+        return SWAPS.get(tok.text)
+
+    def add(self, tok: Tok, replacement: str, kind: str, fn: str, module: str) -> None:
+        start = self.source.rfind("\n", 0, tok.start) + 1
+        end = self.source.find("\n", tok.start)
+        line = self.source[start:end if end >= 0 else len(self.source)]
+        column = tok.start - start
+        snippet = line[:column] + replacement + line[column + len(tok.text):]
+        self.sites.append(Mutant(f"{self.file}:{tok.line}:{column + 1}", self.file,
+                                 tok.text, replacement, snippet.strip(), "operator sweep", kind=kind,
+                                 offset=tok.start, site_module=module, site_function=fn))
+
+    def expressions(self, i: int, end: int, kind: str, fn: str, module: str) -> None:
+        if kind not in self.kinds:
+            return
+        while i < end:
+            w = self.words[i]
+            if (w == "#" and i + 1 in self.close) or (w == "proof" and self.words[i + 1:i + 2] == ["{"]):
+                i = self.following(i + 1)
+            elif w in ("assert", "assert_by_contradiction", "reveal", "reveal_with_fuel", "broadcast"):
+                i = self.proof_statement_end(i + 1, end)
+            elif w in LOOP_CLAUSES:
+                i = self.loop_body(i + 1, end)
+            elif self.words[i - 1:i + 1] == ["::", "<"]:
+                i = self.after_generic_args(i, end)
+            elif w == "let":
+                # Skip binding patterns and declared types. The initializer is an expression.
+                i += 1
+                while i < end and self.words[i] not in ("=", ";"):
+                    i = self.following(i)
+            else:
+                replacement = self.replacement(i, end)
+                if replacement is not None:
+                    self.add(self.tokens[i], replacement, kind, fn, module)
+                i += 1
+
+    def function_end(self, i: int, end: int, module: str) -> int:
+        fn = self.words[i + 1]
+        modifier = i - 1
+        if self.words[modifier] == ")":  # e.g. spec(checked) fn
+            modifier = self.open[modifier] - 1
+        mode = self.words[modifier] if modifier >= 0 and self.words[modifier] in ("proof", "spec") else "exec"
+        i += 2
+        clause_start = i
+        clause = None
+        while i < end:
+            word = self.words[i]
+            after = self.following(i)
+            # Contract expressions can have braced if/else or match arms before the body.
+            body = word == "{" and (after == end or self.words[after] in ITEM_START)
+            if word in CLAUSES or body or word == ";":
+                if mode != "proof" and clause in SPEC_CLAUSES:
+                    self.expressions(clause_start, i, "spec", fn, module)
+                clause_start, clause = after, word
+            if body:
+                if mode != "proof":
+                    self.expressions(i + 1, after - 1, mode, fn, module)
+                return after
+            if word == ";":
+                return after
+            i = after
+        return end
+
+    def items(self, i: int, end: int, inside_verus: bool, module: str) -> None:
+        while i < end:
+            w = self.words[i]
+            if w == "#" and self.words[i + 1:i + 7] == ["[", "cfg", "(", "test", ")", "]"]:
+                i = item_end(self.tokens, i + 7, end)
+            elif w == "mod" and i + 2 < end and self.words[i + 2] == "{":
+                child = "::".join(filter(None, (module, norm_ident(self.tokens[i + 1]))))
+                self.modules.add(child)
+                self.items(i + 3, self.close[i + 2], inside_verus, child)
+                i = self.following(i + 2)
+            elif w == "{":
+                is_verus = inside_verus or self.words[max(0, i - 2):i] == ["verus", "!"]
+                self.items(i + 1, self.close[i], is_verus, module)
+                i = self.following(i)
+            elif inside_verus and w == "fn" and i + 1 < end and self.tokens[i + 1].kind == "ident":
+                i = self.function_end(i, end, module)
+            else:
+                i = self.following(i)
+
+
+def enumerate_sites(file: str, source: str, kinds: set[str]) -> list[Mutant]:
+    parser = SweepParser(file, source, kinds)
+    if not _has_root_inner_attr(parser.tokens, _CFG_TEST_BODY):
+        parser.items(0, len(parser.tokens), False, module_path(file) or "")
+    return parser.sites
+
+
+def render_sweep(results: list[MutantResult]) -> str:
+    counts = {k: sum(x.verdict == k for x in results) for k in ("killed", "survived", "invalid", "error")}
+    lines = ["# Operator sweep", "", f"{len(results)} sites. " + ", ".join(f"{n} {k}" for k,n in counts.items()) + "."]
+    for verdict in ("survived", "invalid", "error"):
+        for x in results:
+            if x.verdict == verdict:
+                m = x.mutant
+                lines.append(f"- {verdict} `{m.id}` · `{m.site_function}` ({m.kind}, `{m.find}` → `{m.replace}`): `{m.why}`"
+                             + (f" — {x.run.headline}" if verdict != "survived" else ""))
+    return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------------------------
@@ -1080,14 +1464,26 @@ class SeedResult:
     run: VerusRun
 
 
-def run_seeds(verus: str, cfg: Config, count: int) -> list[SeedResult]:
-    """Whole crate under `--no-cheating` once per Z3 seed 1..=count. A proof that only holds for
-    a lucky seed is brittle and will break on an unrelated change."""
-    lib_rs = cfg.lib_rs.relative_to(cfg.root)
-    workers = max(1, min(count, os.cpu_count() or 1))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        runs = list(pool.map(lambda s: run_verus(verus, lib_rs, cfg.root, seed_args(s)), range(1, count + 1)))
-    return [SeedResult(s, r) for s, r in zip(range(1, count + 1), runs)]
+def seed_range(value: str) -> range:
+    if value == "0":  # backwards-compatible opt-out
+        return range(0)
+    m = re.fullmatch(r"(?:(\d+)\.\.)?(\d+)", value)
+    if not m:
+        raise argparse.ArgumentTypeError("expected N or FIRST..LAST")
+    first, last = int(m[1] or 1), int(m[2])
+    if not 0 <= first <= last <= 2**32 - 1:
+        raise argparse.ArgumentTypeError("expected ascending unsigned 32-bit seeds")
+    return range(first, last + 1)
+
+
+def run_seeds(verus: str, work: Path, seeds: range, jobs: int, rlimit: float | None) -> list[SeedResult]:
+    def check(seed: int) -> SeedResult:
+        args = seed_args(seed)
+        if rlimit is not None:
+            args.extend(["--rlimit", str(rlimit)])
+        return SeedResult(seed, run_verus(verus, Path("src/lib.rs"), work, args))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(seeds), jobs)) as pool:
+        return list(pool.map(check, seeds))
 
 
 def seeds_ok(results: list[SeedResult], want_verified: int) -> bool:
@@ -1108,17 +1504,21 @@ class Report:
     z3: str | None = None
     verify: VerusRun | None = None
     seeds: list[SeedResult] | None = None
+    rlimit: float | None = None
     static_files: int = 0
     violations: list[Violation] = dataclasses.field(default_factory=list)
     mutations: list[MutantResult] | None = None
     intents: list[str] = dataclasses.field(default_factory=list)
     tcb_doc: str = ""
+    mutation_filter: str = ""
+    min_verified: int = 1
+    lockstep_errors: list[str] = dataclasses.field(default_factory=list)
 
 
 def mutation_summary(results: list[MutantResult]) -> str:
     killed = sum(1 for x in results if x.verdict == "killed")
     witnessed = sum(1 for x in results if x.mutant.witness)
-    rlimit = sum(1 for x in results if x.run.outcome == "resource-limit")
+    rlimit = sum(1 for x in results if x.verdict == "error" and x.run.resource_limited)
     kinds = {k: sum(1 for x in results if x.mutant.kind == k) for k in MUTANT_KINDS}
     by_kind = ", ".join(f"{k} {n}" for k, n in kinds.items() if n)
     return (f"{killed}/{len(results)} killed ({witnessed} with a witness"
@@ -1132,17 +1532,21 @@ def render_receipt(r: Report) -> str:
     lines.append("| --- | --- |")
     lines.append(f"| Toolchain | Verus `{r.verus_version or m['verus_version']}`, Z3 `{r.z3 or m['z3_version']}`, "
                  f"rustc `{m['rustc_version']}`, vstd `={m['vstd_version']}` |")
+    if r.lockstep_errors:
+        lines.append("| Manifest lockstep | **FAIL**: " + ", ".join(r.lockstep_errors) + " |")
     if r.verify is None:
-        lines.append("| Verification | not run (no `--verify`) |")
+        lines.append("| Verification | not run |")
     else:
         v = r.verify
-        status = "PASS" if v.outcome == "verified" else f"**FAIL** ({v.outcome})"
+        status = "PASS" if v.outcome == "verified" and v.verified >= r.min_verified else "**FAIL**"
         lines.append(f"| Verification | {status}: {v.verified} verified, {v.errors} errors, "
                      f"SMT {v.smt_ms} ms / total {v.total_ms} ms |")
     if r.seeds is not None:
-        passed = sum(1 for s in r.seeds if s.run.outcome == "verified")
-        failed = [str(s.seed) for s in r.seeds if s.run.outcome != "verified"]
+        failed = [str(s.seed) for s in r.seeds if r.verify is None or not seeds_ok([s], r.verify.verified)]
+        passed = len(r.seeds) - len(failed)
         lines.append(f"| Z3 seed stability | {passed}/{len(r.seeds)} seeds verified"
+                     f" (seeds {r.seeds[0].seed}..{r.seeds[-1].seed}, rlimit {r.rlimit or 'default'}, "
+                     f"worst SMT {max(s.run.smt_ms for s in r.seeds)} ms)"
                      f"{' (failed: ' + ', '.join(failed) + ')' if failed else ''} |")
     bypass = len(r.violations)
     lines.append(f"| Anti-cheat (static) | {'**' + str(bypass) + ' violation(s)**' if bypass else '0 bypasses'} "
@@ -1150,8 +1554,15 @@ def render_receipt(r: Report) -> str:
     if r.mutations is None:
         lines.append("| Mutation non-vacuity | not run (no `--mutations`) |")
     else:
-        lines.append(f"| Mutation non-vacuity | {mutation_summary(r.mutations)} |")
+        lines.append(f"| Mutation non-vacuity{r.mutation_filter} | {mutation_summary(r.mutations)} |")
     lines.append("")
+    if r.seeds and r.verify:
+        for seed in r.seeds:
+            if not seeds_ok([seed], r.verify.verified):
+                functions = ", ".join(sorted(f for f, ok in seed.run.functions.items() if not ok))
+                lines.append(f"- Seed {seed.seed}: {seed.run.outcome}, {seed.run.verified} verified; "
+                             f"functions: {functions or 'unavailable'}")
+        lines.append("")
     if r.violations:
         lines += ["### Anti-cheat violations", ""] + [f"- `{v}`" for v in r.violations] + [""]
     if r.mutations:
@@ -1180,20 +1591,34 @@ def log(msg: str) -> None:
 
 
 def run_gates(cfg: Config, args: argparse.Namespace) -> int:
+    sources = load_sources(cfg.src_dir)
+    with tempfile.TemporaryDirectory(prefix="pdd-baseline-") as tmp:
+        return check_snapshot(cfg, args, sources, Path(tmp))
+
+
+def write_sources(work: Path, sources: dict[str, str]) -> None:
+    for name, text in sources.items():
+        file = work / "src" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+
+
+def check_snapshot(cfg: Config, args: argparse.Namespace, sources: dict[str, str], work: Path) -> int:
     manifest = json.loads(cfg.toolchain.read_text(encoding="utf-8"))
-    report = Report(manifest=manifest, name=cfg.name, tcb_doc=cfg.tcb_doc)
+    report = Report(manifest=manifest, name=cfg.name, tcb_doc=cfg.tcb_doc, min_verified=cfg.min_verified)
     failed = False
     log(f"kernel crate {cfg.name} ({cfg.crate_dir.relative_to(cfg.root).as_posix() or '.'} under {cfg.root})")
 
     errors = check_lockstep((cfg.crate_dir / "Cargo.toml").read_text(encoding="utf-8"),
                             cfg.lockfile.read_text(encoding="utf-8"), manifest)
+    report.lockstep_errors = errors
     for e in errors:
         log(f"FAIL [lockstep] {e}")
     failed |= bool(errors)
     log(f"[1/5] manifest lockstep: {'FAIL' if errors else 'OK'} (vstd =={manifest['vstd_version']})")
 
-    report.violations = check_anticheat(cfg)
-    report.static_files = len(load_sources(cfg.src_dir))
+    report.violations = check_anticheat(cfg, sources)
+    report.static_files = len(sources)
     for v in report.violations:
         log(f"FAIL {v}")
     failed |= bool(report.violations)
@@ -1201,55 +1626,86 @@ def run_gates(cfg: Config, args: argparse.Namespace) -> int:
         f"({report.static_files} files, {len(report.violations)} violations)")
 
     verus = None
-    if args.verify or args.mutations or args.seeds:
+    if not failed and (args.verify or args.mutations or args.seeds or args.sweep):
         verus = resolve_verus(cfg, args.verus_bin)
         version = parse_verus_version(subprocess.run([verus, "--version"], capture_output=True, text=True,
                                                      check=False).stdout)
         report.verus_version = version
         report.z3 = z3_version(verus, manifest["z3_version"])
         if version != manifest["verus_version"]:
-            log(f"FAIL [lockstep] verus --version is {version}, toolchain manifest says {manifest['verus_version']}")
+            report.lockstep_errors.append(f"Verus version {version} differs from {manifest['verus_version']}")
+            log(f"FAIL [lockstep] {report.lockstep_errors[-1]}")
+            verus = None
             failed = True
 
-    if (args.verify or args.seeds) and verus:
-        run = run_verus(verus, cfg.lib_rs.relative_to(cfg.root), cfg.root, ["--time"])
+    baseline_ok = False
+    if verus:
+        write_sources(work, sources)
+        run = run_verus(verus, Path("src/lib.rs"), work)
         report.verify = run
-        ok = run.outcome == "verified" and run.errors == 0 and run.verified >= cfg.min_verified
+        baseline_ok = run.outcome == "verified" and run.errors == 0 and run.verified >= cfg.min_verified
         if run.outcome != "verified":
             log(f"FAIL [verify] {run.outcome}: {run.headline}")
         elif run.verified < cfg.min_verified:
             log(f"FAIL [verify] only {run.verified} items verified, expected at least {cfg.min_verified}")
-        failed |= not ok
-        log(f"[3/5] verification: {'OK' if ok else 'FAIL'} ({run.verified} verified, {run.errors} errors, "
+        failed |= not baseline_ok
+        log(f"[3/5] verification: {'OK' if baseline_ok else 'FAIL'} ({run.verified} verified, {run.errors} errors, "
             f"SMT {run.smt_ms} ms, total {run.total_ms} ms)")
-        if args.seeds:
-            report.seeds = run_seeds(verus, cfg, args.seeds)
+        if baseline_ok and args.module and args.module not in run.function_modules.values():
+            production, _ = module_files({f: _scan_file_detail(f, src, f == "lib.rs") for f, src in sources.items()})
+            names = set()
+            for f in production:
+                parser = SweepParser(f, sources[f], set())
+                parser.items(0, len(parser.tokens), False, module_path(f) or "")
+                names.update(parser.modules)
+            if args.module not in names:
+                log(f"FAIL unknown module: {args.module}")
+                return 2
+        if baseline_ok and args.seeds:
+            report.rlimit = args.rlimit
+            report.seeds = run_seeds(verus, work, args.seeds, args.jobs, args.rlimit)
             for s in report.seeds:
                 if s.run.outcome != "verified" or s.run.verified != run.verified:
-                    log(f"FAIL [seeds] seed {s.seed}: {s.run.outcome}, {s.run.verified} verified: {s.run.headline}")
+                    names = ", ".join(sorted(f for f, success in s.run.functions.items() if not success)) or "unavailable"
+                    log(f"FAIL [seeds] functions {names}; seed {s.seed}: {s.run.outcome}, {s.run.verified} verified: {s.run.headline}")
             sok = seeds_ok(report.seeds, run.verified)
             failed |= not sok
             passed = sum(1 for s in report.seeds if s.run.outcome == "verified" and s.run.verified == run.verified)
-            log(f"      Z3 seed stability: {passed}/{args.seeds} seeds verified {run.verified} items "
-                f"({'OK' if sok else 'FAIL'})")
+            log(f"      Z3 seed stability: {passed}/{len(args.seeds)} seeds verified {run.verified} items "
+                f"({'OK' if sok else 'FAIL'}, {len(args.seeds) - passed} failed), worst whole-crate SMT {max(s.run.smt_ms for s in report.seeds)} ms")
+            (micros, name), seed = max((s.run.slowest_function, s.seed) for s in report.seeds)
+            if name:
+                log(f"      slowest function: {name}, {micros / 1000:.3f} ms (seed {seed})")
+            if args.module:
+                worst = max(s.run.module_smt_ms.get(args.module, 0) for s in report.seeds)
+                log(f"      {args.module}: worst module SMT {worst} ms (whole crate checked on every seed)")
     else:
-        log("[3/5] verification: skipped (use --verify)")
+        log("[3/5] verification: skipped (prerequisite failed)" if failed else "[3/5] verification: skipped (use --verify)")
 
     if args.mutations and verus:
-        mutants, merrs = load_mutants(cfg)
+        mutants, merrs = load_mutants(cfg, sources)
         for e in merrs:
             log(f"FAIL [mutants] {e}")
         failed |= bool(merrs)
-        baseline = run_verus(verus, cfg.lib_rs.relative_to(cfg.root), cfg.root)
-        if baseline.outcome != "verified":
-            log(f"FAIL [mutants] the unmutated crate does not verify ({baseline.outcome}): {baseline.headline}")
-            failed = True
-        elif mutants and not merrs:
+        if not baseline_ok or merrs:
+            log("FAIL [mutants] prerequisites failed")
+        elif mutants:
+            if args.module:
+                mutants = [m for m in mutants if module_path(m.file) == args.module]
+                if not mutants:
+                    log(f"FAIL no mutants for module {args.module}")
+                    return 2
+                report.mutation_filter += f" (module `{args.module}`)"
+            if args.mutation_shard != (1, 1):
+                index, total = args.mutation_shard
+                report.mutation_filter += f" (shard {index}/{total} of {len(mutants)} mutants)"
+                log(f"mutation selection{report.mutation_filter}")
+                mutants = partition_mutants(mutants, args.mutation_shard)
             start = time.monotonic()
-            results = run_mutations(verus, cfg, mutants)
+            results = run_mutations(verus, cfg, mutants, args.jobs, args.verify_mode, sources)
             report.mutations = results
             for x in results:
-                note = "" if x.verdict == "killed" else f"  <-- {x.verdict.upper()}: {x.run.headline}"
+                note = "" if x.verdict == "killed" else f"  <-- {x.verdict.upper()}: {x.run.headline or x.run.outcome}"
                 log(f"      {x.mutant.id}: {x.verdict} ({x.scope}, {x.run.seconds:.2f}s){note}")
             killed = sum(1 for x in results if x.verdict == "killed")
             failed |= killed != len(results)
@@ -1259,6 +1715,17 @@ def run_gates(cfg: Config, args: argparse.Namespace) -> int:
             log("[4/5] mutation non-vacuity: FAIL (no valid mutants)")
     else:
         log("[4/5] mutation non-vacuity: skipped (use --mutations)")
+
+    if args.sweep and verus and baseline_ok:
+        production, _ = module_files({f: _scan_file_detail(f, src, f == "lib.rs") for f, src in sources.items()})
+        sites = [m for f, src in sources.items() if f in production
+                 for m in enumerate_sites(f, src, args.kinds) if not args.module or m.site_module == args.module]
+        results = run_mutations(verus, cfg, sites, args.jobs, args.verify_mode, sources)
+        sweep = render_sweep(results)
+        print(sweep, end="")
+        if args.out:
+            args.out.write_text(sweep, encoding="utf-8")
+        failed |= any(x.verdict == "error" for x in results)
 
     if args.receipt:
         report.intents = sorted(p.relative_to(cfg.root).as_posix() for p in cfg.root.glob(cfg.intent_glob)
@@ -1657,17 +2124,9 @@ class MutantTests(unittest.TestCase):
         for kind in ("contract", "overclaim"):
             self.assertIn("caller-facing `witness`", self.check({"kind": kind})[1][0])
 
-    def test_scope_is_the_witness_else_the_module_else_the_crate(self) -> None:
+    def test_source_module_paths(self) -> None:
         self.assertEqual([module_path(f) for f in ("smoke.rs", "a/b.rs", "a/mod.rs", "lib.rs", "main.rs")],
                          ["smoke", "a::b", "a", None, None])
-        plain = Mutant("m1", "a/b.rs", "x", "y", "w", "t.json")
-        self.assertEqual(mutant_scope(plain), ("module `a::b`", ["--verify-module", "a::b"]))
-        witnessed = dataclasses.replace(plain, witness="lemma")
-        self.assertEqual(mutant_scope(witnessed),
-                         ("witness `lemma`", ["--verify-only-module", "a::b", "--verify-function", "lemma"]))
-        self.assertIsNone(mutant_scope(dataclasses.replace(plain, file="lib.rs")))
-        self.assertNotIn("--no-cheating", SCOPED_ARGS)
-        self.assertIn("--no-cheating", VERUS_ARGS)
 
     def test_bad_documents(self) -> None:
         for doc in ({}, {"mutants": []}, {"mutants": ["x"]}, []):
@@ -1690,19 +2149,28 @@ class VerusClassificationTests(unittest.TestCase):
         self.assertEqual((run.outcome, run.verified, run.total_ms, run.smt_ms), ("verified", 7, 240, 3))
         self.assertEqual(verdict_for(run), "survived")
 
+    @staticmethod
+    def diagnostic(msg, code=None):
+        return json.dumps({"level": "error", "message": msg, "code": code}) + "\n"
+
     def test_verification_error_kills(self) -> None:
-        run = classify_run(1, self.ok_json(errors=1), "error: postcondition not satisfied\n")
+        run = classify_run(1, self.ok_json(errors=1), self.diagnostic("postcondition not satisfied"))
         self.assertEqual((run.outcome, verdict_for(run)), ("verification-error", "killed"))
-        self.assertEqual(run.headline, "error: postcondition not satisfied")
+        self.assertEqual(run.headline, "postcondition not satisfied")
 
     def test_resource_limit_alone_is_not_a_kill(self) -> None:
-        rlimit = "error: function body check: resource limit (rlimit) exceeded; consider rerunning\n"
-        tail = "error: aborting due to 1 previous error\n"
+        rlimit = self.diagnostic("function body check: resource limit (rlimit) exceeded; consider rerunning")
+        tail = self.diagnostic("aborting due to 1 previous error")
         run = classify_run(1, self.ok_json(errors=1), rlimit + tail)
         self.assertEqual((run.outcome, verdict_for(run)), ("resource-limit", "error"))
         self.assertIn("rlimit", run.headline)
-        mixed = classify_run(1, self.ok_json(errors=2), rlimit + "error: assertion failed\n" + tail)
-        self.assertEqual((mixed.outcome, verdict_for(mixed), mixed.headline), ("verification-error", "killed", "error: assertion failed"))
+        mixed = classify_run(1, self.ok_json(errors=2), rlimit + self.diagnostic("assertion failed") + tail)
+        self.assertEqual((mixed.outcome, verdict_for(mixed)), ("verification-error", "killed"))
+        mixed.functions = {"m::lemma": False}
+        m = Mutant("x", "m.rs", "0", "1", "w", "t", "lemma")
+        self.assertEqual(judge(m, mixed).verdict, "error")
+        mixed.timeouts = ("other",)
+        self.assertEqual(judge(m, mixed).verdict, "killed")
 
     def test_compile_error_is_an_invalid_mutant(self) -> None:
         data = self.ok_json(errors=0, verified=0)
@@ -1719,25 +2187,13 @@ class VerusClassificationTests(unittest.TestCase):
         data["verification-results"]["is-verifying-entire-crate"] = False
         self.assertEqual(classify_run(0, data, "").outcome, "tool-error")
 
-    def test_scoped_run_reports_a_kill_or_an_unbroken_scope(self) -> None:
-        data = self.ok_json()
-        data["verification-results"]["is-verifying-entire-crate"] = False
-        self.assertEqual(verdict_for(classify_run(0, data, "", scoped=True)), "survived")
-        # Verus 0.2026.11.29 prints no `success` field for a `--verify-*` run.
-        scoped = {"verification-results": {"encountered-error": False, "encountered-vir-error": False,
-                                           "verified": 1, "errors": 0, "is-verifying-entire-crate": False}}
-        self.assertEqual(verdict_for(classify_run(0, scoped, "", scoped=True)), "survived")
-        self.assertEqual(classify_run(0, scoped, "").outcome, "compile-error")
-        scoped["verification-results"]["encountered-error"] = True
-        self.assertEqual(verdict_for(classify_run(0, scoped, "", scoped=True)), "invalid")
-        scoped["verification-results"].update({"encountered-error": False, "verified": 0})
-        self.assertEqual(verdict_for(classify_run(0, scoped, "", scoped=True)), "invalid")
+    def test_partial_failure_and_mixed_compiler_errors_never_kill(self) -> None:
         data = self.ok_json(errors=1)
         data["verification-results"]["is-verifying-entire-crate"] = False
-        self.assertEqual(verdict_for(classify_run(1, data, "error: assertion failed\n", scoped=True)), "killed")
-        data["verification-results"].update(success=False, errors=0)
-        ambiguous = "error: more than one match found for --verify-function lemma\n"
-        self.assertEqual(verdict_for(classify_run(1, data, ambiguous, scoped=True)), "invalid")
+        self.assertEqual(verdict_for(classify_run(1, data, self.diagnostic("assertion failed"))), "error")
+        errs = self.diagnostic("assertion failed") + self.diagnostic("mismatched types", {"code": "E0308"})
+        self.assertEqual(verdict_for(classify_run(1, self.ok_json(errors=1), errs)), "invalid")
+        self.assertEqual(verdict_for(classify_run(1, self.ok_json(errors=1), "")), "error")
 
     def test_nonzero_exit_without_errors_is_not_verified(self) -> None:
         self.assertNotEqual(classify_run(1, self.ok_json(), "").outcome, "verified")
@@ -1746,35 +2202,21 @@ class VerusClassificationTests(unittest.TestCase):
         self.assertEqual(parse_verus_json('warning: x\n{"a": 1}\n'), {"a": 1})
         self.assertIsNone(parse_verus_json("no json here"))
 
-    def test_witness_that_still_verifies_is_survived_not_rechecked(self) -> None:
-        """A declared witness is a claim: when it still verifies, the verdict is `survived` even if
-        some other function of the crate would fail (no silent fallback to the whole crate)."""
-        calls: list[list[str] | None] = []
-        scoped_ok = VerusRun("verified", 0, verified=1, entire_crate=False)
-        crate_fail = VerusRun("verification-error", 1, errors=1, headline="error: elsewhere")
+    def test_cross_module_failure_requires_the_exact_witness(self) -> None:
+        m = Mutant("x", "a.rs", "0", "1", "edit public spec", "test")
+        bad = VerusRun("verification-error", 1, errors=1, functions={"a::lemma": True, "b::lemma": False})
+        self.assertEqual(judge(m, bad).verdict, "killed")
+        self.assertEqual(judge(dataclasses.replace(m, witness="lemma"), bad).verdict, "survived")
+        self.assertEqual(judge(dataclasses.replace(m, witness="missing"), bad).verdict, "invalid")
+        self.assertEqual(judge(dataclasses.replace(m, file="b.rs", witness="lemma"), bad).verdict, "killed")
 
-        def fake_run_verus(verus, lib_rs, cwd, extra=None, scope=None):  # noqa: ANN001
-            calls.append(scope)
-            return dataclasses.replace(scoped_ok if scope is not None else crate_fail)
-
-        with tempfile.TemporaryDirectory(prefix="pdd-selftest-") as tmp:
-            src = Path(tmp) / "k" / "src"
-            src.mkdir(parents=True)
-            (src / "lib.rs").write_text("pub mod m;\n", encoding="utf-8")
-            (src / "m.rs").write_text("fn lemma() { x + 1 }\n", encoding="utf-8")
-            cfg = parse_config({"crate_dir": "k", "lockfile": "L", "mutants_dir": "m", "intent_glob": "*",
-                                "tcb_doc": "t", "min_verified": 1}, None, Path(tmp))
-            original = globals()["run_verus"]
-            globals()["run_verus"] = fake_run_verus
-            try:
-                witnessed = run_mutant("verus", cfg, Mutant("w", "m.rs", "x + 1", "x", "w", "t.json", "lemma"))
-                plain = run_mutant("verus", cfg, Mutant("p", "m.rs", "x + 1", "x", "w", "t.json"))
-            finally:
-                globals()["run_verus"] = original
-        self.assertEqual((witnessed.verdict, witnessed.scope), ("survived", "witness `lemma`"))
-        self.assertEqual((plain.verdict, plain.scope), ("killed", "crate"))
-        self.assertEqual(calls[0], ["--verify-only-module", "m", "--verify-function", "lemma"])
-        self.assertEqual(calls[1:], [["--verify-module", "m"], None])
+    def test_seed_range(self) -> None:
+        self.assertEqual(list(seed_range("20")), list(seed_range("1..20")))
+        self.assertEqual(list(seed_range("0")), [])
+        self.assertEqual(list(seed_range("0..2")), [0, 1, 2])
+        for bad in ("3..1", "-1", "1.5", "1...2", "4294967296"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                seed_range(bad)
 
     def test_seed_stability(self) -> None:
         self.assertEqual(seed_args(7), ["--smt-option", "smt.random_seed=7"])
@@ -1784,6 +2226,158 @@ class VerusClassificationTests(unittest.TestCase):
         self.assertFalse(seeds_ok([], 12))
         flaky = ok + [SeedResult(3, VerusRun("resource-limit", 1, verified=11, errors=1))]
         self.assertFalse(seeds_ok(flaky, 12))
+
+
+class SweepTests(unittest.TestCase):
+    def test_regions_and_source_offsets(self) -> None:
+        source = r'''// λ ◆ + 0
+verus! {
+pub open spec fn spec_test(x: int) -> int
+    decreases 2 - x,
+{ if x <= 2 { x + 1 } else { 0 } }
+
+pub proof fn lemma(x: int) requires x < 1, { assert(x < 2); }
+pub fn exec_test(x: u64) -> (r: u64)
+    ensures r == if x > 0 { x - 1 } else { 0 },
+{
+    let _s = r#"assert(x + 2); && ||"#;
+    proof { assert(x < 0); }
+    assert forall|i: int| i < 2 implies i + 1 <= 2 by { }
+    reveal_with_fuel(spec_test, 2);
+    broadcast use group;
+    while x > 1
+        invariant x <= 2,
+        decreases x - 1,
+    { break; }
+    x - 1u64
+}
+}
+#[cfg(test)]
+mod tests { verus! { fn hidden() { 0 + 2 } } }
+'''
+        ms = enumerate_sites("kernel.rs", source, {"exec", "spec"})
+        self.assertEqual([m.find for m in ms if m.kind == "exec"], [">", "1", "-", "1u64"])
+        self.assertEqual([m.find for m in ms if m.kind == "spec"],
+                         ["<=", "2", "+", "1", "0", "==", ">", "0", "-", "1", "0"])
+        for m in ms:
+            self.assertEqual(source[m.offset:m.offset+len(m.find)], m.find)
+            self.assertNotEqual(changed_source(source, m), source)
+        self.assertEqual(ms[-1].replace, "0u64")
+        self.assertEqual(len({m.id for m in ms}), len(ms))
+
+    def test_joint_punctuation_and_module_names(self) -> None:
+        source = """mod nested { verus! { spec fn foo(a: int, b: int) -> bool {
+            a != b && (a < b || a >= b) ==> a * b / 2 == 0
+        } } }"""
+        found = enumerate_sites("lib.rs", source, {"spec"})
+        self.assertEqual([m.find for m in found], ["!=", "&&", "<", "||", ">=", "*", "/", "2", "==", "0"])
+        self.assertEqual({m.site_module for m in found}, {"nested"})
+        self.assertFalse(enumerate_sites("lib.rs", source, {"exec"}))
+
+    def test_nested_proof_clauses_types_and_literals(self) -> None:
+        source = """verus! {
+          fn f(x: u64) -> u64 {
+            let item: Option<u64> = Some(1u64);
+            let pair = (0u8, 2u8);
+            let value = pair.0;
+            assert forall|i: int| { i < 1 } implies { i <= 1 } by { assert(1 == 1); }
+            while x > 0 invariant if x == 2 { x >= 1 } else { x <= 2 },
+                decreases x - 1, { break; }
+            x / 2u64
+          }
+        }"""
+        sites = enumerate_sites("m.rs", source, {"exec"})
+        self.assertEqual([m.find for m in sites], ["1u64", "0u8", "2u8", ">", "0", "/", "2u64"])
+        self.assertTrue(all(m.site_function == "f" for m in sites))
+
+    def test_exact_offsets_with_repeated_tokens(self) -> None:
+        src = "verus! { fn f() -> u32 { 1 + 1 } }"
+        first, _, second = enumerate_sites("lib.rs", src, {"exec"})
+        self.assertIn("0 + 1", changed_source(src, first))
+        self.assertIn("1 + 0", changed_source(src, second))
+        with self.assertRaises(ValueError):
+            changed_source(src.replace("1", "2"), first)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_both_modes_compile_the_entire_mutant_and_restore_other_files(self) -> None:
+        from unittest.mock import patch
+
+        sources = {"lib.rs": GOOD_LIB.replace("pub mod smoke;", "pub mod smoke; pub mod caller;"),
+                   "smoke.rs": GOOD_MOD, "caller.rs": GOOD_MOD}
+        mutants = [Mutant(f, f, "x: u64", "x: u32", "changed signature", "list")
+                   for f in ("smoke.rs", "caller.rs")]
+        def verifier(binary, lib_rs, cwd, extra=None):
+            self.assertEqual(lib_rs, Path("src/lib.rs"))
+            self.assertEqual((cwd/lib_rs).read_text(), sources["lib.rs"])
+            self.assertEqual(sum((cwd/"src"/f).read_text() != src for f,src in sources.items()), 1)
+            self.assertFalse(any(a.startswith("--verify-") for a in extra or ()))
+            return VerusRun("compile-error", 1, headline="caller type mismatch")
+        with patch(__name__ + ".native_compiler", return_value=[]), patch(__name__ + ".run_verus", verifier):
+            for mode in ("full", "fast"):
+                results = run_mutations("verus", None, mutants, 1, mode, sources)
+                self.assertEqual([r.verdict for r in results], ["invalid", "invalid"])
+        self.assertIn("--no-cheating", VERUS_ARGS)
+
+    def test_verifier_command_preserves_all_checks_on_every_path(self) -> None:
+        from unittest.mock import patch
+        output = json.dumps({"verification-results": {"success": True, "verified": 1, "errors": 0,
+                                                       "is-verifying-entire-crate": True}})
+        complete = subprocess.CompletedProcess([], 0, output, "")
+        for extra in ([], ["--multiple-errors", "0", "--num-threads", "1"],
+                      [*seed_args(7), "--rlimit", "2"], ["-V", "spinoff-all"]):
+            with patch("subprocess.run", return_value=complete) as command:
+                self.assertEqual(run_verus("verus", Path("src/lib.rs"), Path("."), extra).outcome, "verified")
+            argv = command.call_args.args[0]
+            self.assertEqual(argv.count("--no-cheating"), 1)
+            self.assertFalse(set(argv) & {"--no-verify", "--no-lifetime", "--verify-module", "--verify-function"})
+
+    def test_seed_cli(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+        with patch.object(sys, "argv", ["pdd-check", "--seeds", "7..9", "--rlimit", "2", "--jobs", "3"]), \
+                patch(__name__ + ".load_config"), patch(__name__ + ".run_gates", return_value=0) as gates:
+            self.assertEqual(main(), 0)
+            args = gates.call_args.args[1]
+            self.assertEqual((list(args.seeds), args.rlimit, args.jobs), ([7, 8, 9], 2, 3))
+        for args in (["--rlimit", "2"], ["--seeds", "4..2"], ["--seeds", "1", "--rlimit", "nan"], ["--jobs", "0"]):
+            with patch.object(sys, "argv", ["pdd-check", *args]), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_shards_are_disjoint_complete_and_stable(self) -> None:
+        mutants = [Mutant(str(i), "a.rs", "0", "1", "change", "test") for i in range(18)]
+        for count in (1, 4, 25):
+            lanes = [partition_mutants(mutants, (i, count)) for i in range(1, count + 1)]
+            self.assertCountEqual((m for lane in lanes for m in lane), mutants)
+            self.assertLessEqual(max(map(len, lanes)) - min(map(len, lanes)), 1)
+        for bad in ("0/1", "2/1", "0/0", "1.5/2"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                mutation_shard(bad)
+
+    def test_compiler_maps_method_and_timeout_to_witness(self) -> None:
+        m = Mutant("id", "m.rs", "0", "1", "edit", "test", "f")
+        path = "m::T::f"
+        run = VerusRun("verification-error", 1, errors=2, functions={path: False},
+                       function_modules={path: "m"}, resource_limited=True, timeouts=("other",))
+        self.assertEqual(judge(m, run).verdict, "killed")
+        for timeout in ("f", None):
+            run.timeouts = (timeout,)
+            self.assertEqual(judge(m, run).verdict, "error")
+        diag = {"message": "function body check: " + RLIMIT_MARK, "spans": [{
+            "is_primary": True, "text": [{"text": "  pub proof fn other()", "highlight_start": 3,
+                                          "highlight_end": 23}]}]}
+        self.assertEqual(timeout_function(diag), "other")
+        diag["spans"][0]["expansion"] = {"macro_decl_name": "example!"}
+        self.assertIsNone(timeout_function(diag))
+
+    def test_native_compile_error_cannot_kill(self) -> None:
+        from unittest.mock import patch
+        result = judge(Mutant("id", "a.rs", "0", "1", "edit", "test"), VerusRun("verification-error", 1, errors=1))
+        native = subprocess.CompletedProcess([], 1, "", json.dumps({"level": "error", "message": "invalid types"}))
+        with patch("subprocess.run", return_value=native):
+            self.assertEqual(confirm_compiles(result, ["rustc"], Path(".")).verdict, "invalid")
 
 
 class ReceiptTests(unittest.TestCase):
@@ -1827,16 +2421,35 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="run the built-in tests (no Verus needed)")
     ap.add_argument("--static-only", action="store_true", help="manifest lockstep + anti-cheat only (the default)")
     ap.add_argument("--verify", action="store_true", help="also run Verus and check its version")
-    ap.add_argument("--seeds", type=int, default=0, metavar="N",
-                    help="also re-verify the whole crate under Z3 seeds 1..N (implies --verify)")
+    ap.add_argument("--seeds", type=seed_range, default=range(0), metavar="FIRST..LAST",
+                    help="inclusive Z3 seed range, or N for 1..N (implies --verify)")
+    ap.add_argument("--rlimit", type=float, help="positive Verus resource limit for each seed")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="concurrent verifier processes")
+    ap.add_argument("--verify-mode", choices=("fast", "full"), default="fast",
+                    help="fast reuses per-worker scratch trees; full rebuilds each independently")
+    ap.add_argument("--sweep", action="store_true", help="explore operator mutations in spec and exec regions")
+    ap.add_argument("--kinds", default="spec,exec", help="comma-separated sweep regions (spec,exec)")
+    ap.add_argument("--module", help="filter mutation/sweep sites; seed gate retains whole-crate coverage")
+    ap.add_argument("--out", type=Path, help="write the Markdown sweep report")
+    ap.add_argument("--mutation-shard", type=mutation_shard, default=(1, 1), metavar="INDEX/TOTAL",
+                    help="run one disjoint lane of the validated mutant list (1-based)")
     ap.add_argument("--mutations", action="store_true", help="also run the mutation non-vacuity gate")
     ap.add_argument("--receipt", metavar="PATH", help="write the Markdown PDD receipt")
     ap.add_argument("--verus-bin", help=f"verus binary (default: ${VERUS_BIN_ENV}, then the pinned installer)")
     ap.add_argument("--root", type=Path, help="project root (default: the config's `root`, else the current directory)")
     ap.add_argument("--config", type=Path, help=f"kit config (default: {' or '.join(CONFIG_CANDIDATES)} under the root)")
     args = ap.parse_args()
-    if args.seeds < 0:
-        ap.error("--seeds must be >= 0")
+    if args.mutation_shard != (1, 1) and not args.mutations:
+        ap.error("--mutation-shard requires --mutations")
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    if args.rlimit is not None and (not args.seeds or not math.isfinite(args.rlimit) or args.rlimit <= 0):
+        ap.error("--rlimit requires --seeds and a finite positive limit")
+    args.kinds = set(args.kinds.split(","))
+    if not args.kinds <= {"spec", "exec"}:
+        ap.error("--kinds accepts spec,exec")
+    if args.out and not args.sweep:
+        ap.error("--out requires --sweep")
     cwd = Path.cwd()
     if args.self_test:
         explicit = args.config or find_config(args.root or cwd)
@@ -1853,7 +2466,11 @@ def main() -> int:
     except ConfigError as exc:
         log(f"FAIL [config] {exc}")
         return 2
-    return run_gates(cfg, args)
+    try:
+        return run_gates(cfg, args)
+    except (ConfigError, LexError, OSError) as exc:
+        log(f"FAIL {exc}")
+        return 2
 
 
 if __name__ == "__main__":
