@@ -178,8 +178,14 @@ def _skip_ws_and_attrs(src: str, pos: int) -> int:
     return pos
 
 
-def _is_semicolon_item(src: str, pos: int) -> bool:
-    """True for `use`, `static`, `type`, or `const` (not `const fn`) items that end at `;`."""
+def _cfg_target_kind(src: str, pos: int) -> str:
+    """Classifies the construct following `#[cfg(...)]`:
+      - 'semi': `use`/`static`/`type`/`let` or non-fn `const` (ends at `;` at depth 0)
+      - 'item': `fn`/`mod`/`struct`/`enum`/`union`/`trait`/`impl`/`extern`/`macro_rules` or
+                block control flow (`if`/`while`/`for`/`loop`/`match`) (ends at `}` or `;`)
+      - 'elem': struct field, enum variant, match arm, array/arg element or expression
+                (also ends at `,` at depth 0, and never crosses an enclosing delimiter)
+    """
     pos = _skip_ws_and_attrs(src, pos)
     m = re.match(r"pub\b", src[pos:])
     if m:
@@ -199,20 +205,23 @@ def _is_semicolon_item(src: str, pos: int) -> bool:
                 pos += 1
         while pos < len(src) and src[pos].isspace():
             pos += 1
-    m = re.match(r"(use|static|type|const)\b", src[pos:])
-    if not m:
-        return False
-    if m.group(1) == "const":
-        rest = src[pos + m.end():].lstrip()
-        if re.match(r"(?:unsafe\s+|extern\s+)*fn\b", rest):
-            return False
-    return True
+    m = re.match(r"(use|static|type|let|const)\b", src[pos:])
+    if m:
+        if m.group(1) == "const":
+            rest = src[pos + m.end():].lstrip()
+            if re.match(r"(?:unsafe\s+|extern\s+)*fn\b", rest):
+                return "item"
+        return "semi"
+    if re.match(r"(?:(?:default|async|unsafe)\s+)*(?:fn|mod|struct|enum|union|trait|impl|extern|macro_rules|if|while|for|loop|match)\b", src[pos:]):
+        return "item"
+    return "elem"
 
 
 def strip_cfg_test_items(src: str) -> str:
     """Blanks every test/kani-only `#[cfg(...)]` item, including `use`, `const` and `static` items
-    that end at a `;` (even with `{ ... }` blocks inside their initializer). Run after comments
-    and literals are gone."""
+    that end at a `;` (even with `{ ... }` blocks inside their initializer), while never swallowing
+    sibling fields/arms/elements or escaping an enclosing delimiter. Run after comments and
+    literals are gone."""
     out = list(src)
     for m in re.finditer(r"#\s*\[\s*cfg\s*\(", src):
         if out[m.start()] == " ":
@@ -230,24 +239,35 @@ def strip_cfg_test_items(src: str) -> str:
             q += 1
         if q >= len(src) or src[q] != "]" or not _is_test_only_cfg(pred):
             continue
-        semi_only = _is_semicolon_item(src, q + 1)
+        kind = _cfg_target_kind(src, q + 1)
         depth, j = 0, q + 1
+        end = len(src)
         while j < len(src):
             ch = src[j]
             if ch in "{[(":
                 depth += 1
             elif ch in "}])":
+                if depth == 0:
+                    end = j  # enclosing container closes here: never cross it
+                    break
                 depth -= 1
-                if not semi_only and depth == 0 and ch == "}":
+                if kind != "semi" and depth == 0 and ch == "}":
                     k = j + 1
                     while k < len(src) and src[k].isspace():
                         k += 1
-                    j = k if k < len(src) and src[k] == ";" else j
+                    if k < len(src) and (src[k] == ";" or (kind == "elem" and src[k] == ",")):
+                        end = k + 1
+                    else:
+                        end = j + 1
                     break
             elif ch == ";" and depth == 0:
+                end = j + 1
+                break
+            elif ch == "," and depth == 0 and kind == "elem":
+                end = j + 1
                 break
             j += 1
-        for k in range(m.start(), min(j + 1, len(src))):
+        for k in range(m.start(), min(end, len(src))):
             if out[k] != "\n":
                 out[k] = " "
     return "".join(out)
@@ -768,6 +788,23 @@ def engine_suite(c: Cases) -> None:
            bool(entry_violations(w, production_view(good.replace(f"{m}::decide(x)", "local(x)")))))
     c.true("a kernel call inside an exempt function no longer counts as delegation",
            bool(purity_violations(w, production_view(f"fn legacy_reference() {{ {k}::{m}::go(1); }}\n"))) is False)
+    # Nested #[cfg(test)] must never swallow following siblings or cross an enclosing delimiter.
+    nested_base = f"use {k}::{m} as kernel;\nfn f() {{ kernel::go(); }}\n"
+    for label, snippet in {
+        "struct field without comma": "struct S { #[cfg(test)] tag: u64 }\nfn g() -> u64 { x * SCALE / d }\n",
+        "struct field with comma": "struct S { #[cfg(test)] tag: u64, x: u64 }\nfn g() -> u64 { x * SCALE / d }\n",
+        "match arm": "fn g(x: u64) -> u64 { match x { #[cfg(test)] 0 => 1, _ => x * SCALE / d } }\n",
+        "match arm block": "fn g(x: u64) -> u64 { match x { #[cfg(test)] 0 => { 1 } _ => x * SCALE / d } }\n",
+        "array element": "fn g(x: u64) -> u64 { let a = [#[cfg(test)] 1u64, x * SCALE / d]; a[0] }\n",
+        "let statement": "fn g(x: u64) -> u64 { #[cfg(test)] let _t = 1; x * SCALE / d }\n",
+    }.items():
+        c.expect(f"{w.rel}: nested cfg(test) ({label}) must not swallow production code", w, nested_base + snippet, True)
+    c.expect(
+        f"{w.rel}: nested cfg(test) field stays ignored when production code is clean",
+        w,
+        nested_base + "struct S { #[cfg(test)] tag: u64, pub x: u64 }\nfn g(x: u64) -> u64 { #[cfg(test)] let _ = x * SCALE / d; x }\n",
+        False,
+    )
     # Config validation: every forbidden pattern needs a snippet; bad regexes and typos fail loudly.
     base_cfg = {"kernel_crate": "k", "patterns": {"p": {"regex": "x", "snippets": ["x"]}},
                 "wrappers": {"a/src/w.rs": {"kernel_module": "m", "forbidden_patterns": ["p"]}}}
