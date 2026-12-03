@@ -1,0 +1,34 @@
+{
+  "_comment": "Single source of truth for the pinned Verus toolchain. Read by pdd-install-verus.sh and pdd-check.py. Bump verus_release/verus_version/vstd_version/assets together, and keep the kernel crate's `vstd = \"=<vstd_version>\"` pin and Cargo.lock in lockstep (pdd-check.py enforces this).",
+  "verus_release": "release/0.2026.11.29.f823b28",
+  "verus_version": "0.2026.11.29.f823b28",
+  "vstd_version": "0.0.0-2026-11-29-0413",
+  "rustc_version": "1.100.0",
+  "z3_version": "4.16.0",
+  "assets": {
+    "arm64-macos": {
+      "rust_target": "aarch64-apple-darwin",
+      "file": "verus-0.2026.11.29.f823b28-arm64-macos.zip",
+      "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.11.29.f823b28/verus-0.2026.11.29.f823b28-arm64-macos.zip",
+      "sha256": "ba1f2414ad310b244e5ce69d92346cce69f63d03a3ebb74e452f5e064335e45d"
+    },
+    "x86-linux": {
+      "rust_target": "x86_64-unknown-linux-gnu",
+      "file": "verus-0.2026.11.29.f823b28-x86-linux.zip",
+      "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.11.29.f823b28/verus-0.2026.11.29.f823b28-x86-linux.zip",
+      "sha256": "1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16"
+    },
+    "arm64-linux": {
+      "rust_target": "aarch64-unknown-linux-gnu",
+      "file": "verus-0.2026.11.29.f823b28-arm64-linux.zip",
+      "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.11.29.f823b28/verus-0.2026.11.29.f823b28-arm64-linux.zip",
+      "sha256": "04d4734090552428266cf1b15435f0b604603c4b9ec02dbb1dd1120e62bc3e09"
+    },
+    "x86-win": {
+      "rust_target": "x86_64-pc-windows-msvc",
+      "file": "verus-0.2026.11.29.f823b28-x86-win.zip",
+      "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.11.29.f823b28/verus-0.2026.11.29.f823b28-x86-win.zip",
+      "sha256": "40e564b0cb5d2407185a1f0a8c5598734ca2c13878284b53b055fe9cc13002e4"
+    }
+  }
+}
