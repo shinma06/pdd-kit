@@ -1,0 +1,18 @@
+[package]
+name = "quota-verified"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure, Verus-verified quota kernel: oldest-first eviction planning and a saturating free-space floor."
+
+# `vstd` is the only dependency. The `verus!` macro erases ghost code, so a stock
+# `cargo build` / `cargo test` needs no Verus binary. Verification runs through the standalone
+# `verus` CLI pinned in `scripts/verus-toolchain.json` (see `scripts/pdd-check.py`).
+# The `=` pin must stay in lockstep with that manifest and Cargo.lock (pdd-check.py enforces it).
+[dependencies]
+vstd = "=0.0.0-2026-11-29-0413"
+
+[lints]
+workspace = true

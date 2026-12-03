@@ -1,0 +1,14 @@
+[package]
+name = "quota-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Production blob store whose admission and eviction decisions delegate to quota-verified."
+
+[dependencies]
+quota-verified = { path = "../quota-verified" }
+
+[lints]
+workspace = true

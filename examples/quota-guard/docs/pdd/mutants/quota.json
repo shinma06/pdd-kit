@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "kernel": "quota",
+  "mutants": [
+    {
+      "id": "quota-plan-returns-one-short",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "            return Some(k);",
+      "replace": "            return Some(k - 1);",
+      "why": "Deletes one entry too few: the kept entries plus the write exceed the quota (I-2).",
+      "witness": "plan_evictions"
+    },
+    {
+      "id": "quota-plan-evicts-at-equality",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "        if size > quota - kept {",
+      "replace": "        if size >= quota - kept {",
+      "why": "Stops one entry early when the next entry fits exactly, deleting more than necessary (I-3, boundary).",
+      "witness": "plan_evictions"
+    },
+    {
+      "id": "quota-plan-too-large-at-equality",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    if incoming > quota {\n        return None;",
+      "replace": "    if incoming >= quota {\n        return None;",
+      "why": "Refuses a write whose size equals the quota (I-1, boundary).",
+      "witness": "plan_evictions"
+    },
+    {
+      "id": "quota-plan-evicts-everything",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    Some(0)\n}",
+      "replace": "    Some(sizes.len())\n}",
+      "why": "Wipes the whole store when everything already fits: the plan is no longer minimal (I-3).",
+      "witness": "plan_evictions"
+    },
+    {
+      "id": "quota-plan-forgets-entry-size",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "        kept += size;\n",
+      "replace": "",
+      "why": "Drops the running total of kept bytes, so the plan under-counts what stays (I-2).",
+      "witness": "plan_evictions"
+    },
+    {
+      "id": "quota-headroom-wraps",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    free.saturating_sub(floor)",
+      "replace": "    free - floor",
+      "why": "The classic unsigned underflow: free space below the floor wraps to a huge headroom (I-5).",
+      "witness": "headroom"
+    },
+    {
+      "id": "quota-admit-naive-sum",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    free >= floor && incoming <= headroom(free, floor)",
+      "replace": "    free >= floor + incoming",
+      "why": "The textbook check `free >= floor + incoming` overflows u64 for large writes (I-4).",
+      "witness": "admits_write"
+    },
+    {
+      "id": "quota-admit-drops-floor-check",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    free >= floor && incoming <= headroom(free, floor)",
+      "replace": "    incoming <= headroom(free, floor)",
+      "why": "Admits a zero-byte write while free space is already below the floor (I-4).",
+      "witness": "admits_write"
+    },
+    {
+      "id": "quota-decide-ignores-floor",
+      "kind": "exec",
+      "file": "quota.rs",
+      "find": "    if !admits_write(free, incoming, floor) {",
+      "replace": "    if !admits_write(free, incoming, 0) {",
+      "why": "Checks the disk against a zero floor, so a write can eat the reserved free space (I-4).",
+      "witness": "decide"
+    },
+    {
+      "id": "quota-contract-headroom-upper-bound-only",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "        room == if free > floor { free - floor } else { 0 },",
+      "replace": "        room <= free,",
+      "why": "Weakens the headroom contract to a bound; its caller can no longer prove an exact admission (I-5).",
+      "witness": "admits_write"
+    },
+    {
+      "id": "quota-contract-drop-minimality",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "            &&& k == 0 || !fits_after(sizes, (k - 1) as nat, incoming, quota)",
+      "replace": "            &&& true",
+      "why": "Removes minimality from the contract: the exec code still verifies, only the caller-facing theorem catches over-eviction (I-3).",
+      "witness": "lemma_eviction_result"
+    },
+    {
+      "id": "quota-contract-drop-fit",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "            &&& fits_after(sizes, k as nat, incoming, quota)\n",
+      "replace": "            &&& true\n",
+      "why": "Removes the fit clause: any eviction count would satisfy the contract (I-2).",
+      "witness": "lemma_eviction_result"
+    },
+    {
+      "id": "quota-contract-none-unconstrained",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "        None => incoming > quota,",
+      "replace": "        None => true,",
+      "why": "Lets the planner refuse any write, including ones that fit (I-1).",
+      "witness": "lemma_eviction_result"
+    },
+    {
+      "id": "quota-contract-disk-full-unconstrained",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "        Decision::StopDiskFull => free < floor + incoming,",
+      "replace": "        Decision::StopDiskFull => true,",
+      "why": "Lets `decide` report a full disk for any write (I-6: each outcome has exactly one cause).",
+      "witness": "lemma_decision_result"
+    },
+    {
+      "id": "quota-contract-kept-bytes-ignores-entries",
+      "kind": "contract",
+      "file": "quota.rs",
+      "find": "        sizes[k as int] + kept_bytes(sizes, k + 1)",
+      "replace": "        kept_bytes(sizes, k + 1)",
+      "why": "Breaks the specification function itself (every store counts as empty); the worked example pins its meaning.",
+      "witness": "example_eviction_result"
+    },
+    {
+      "id": "quota-overclaim-strict-fit",
+      "kind": "overclaim",
+      "file": "quota.rs",
+      "find": "            &&& kept_bytes(sizes, k as nat) + incoming <= quota",
+      "replace": "            &&& kept_bytes(sizes, k as nat) + incoming < quota",
+      "why": "Over-claim probe: a write that fills the quota exactly is legal, so a strict bound must not be provable.",
+      "witness": "lemma_eviction_result"
+    },
+    {
+      "id": "quota-overclaim-example",
+      "kind": "overclaim",
+      "file": "quota.rs",
+      "find": "        plan == Some(2usize),",
+      "replace": "        plan == Some(1usize),",
+      "why": "Over-claim probe: the worked example must not prove a wrong answer.",
+      "witness": "example_eviction_result"
+    },
+    {
+      "id": "quota-overclaim-never-evicts-all",
+      "kind": "overclaim",
+      "file": "quota.rs",
+      "find": "            &&& evict <= sizes.len()",
+      "replace": "            &&& evict < sizes.len()",
+      "why": "Over-claim probe: deleting every entry can be required (and an empty store yields 0), so `<` must not be provable.",
+      "witness": "lemma_decision_result"
+    }
+  ]
+}

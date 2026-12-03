@@ -1,0 +1,12 @@
+{
+  "_comment": "pdd-kit settings for the quota-guard example. Paths are relative to `root`, which is relative to this file. `toolchain` and `installer` are omitted, so the kit's scripts/verus-toolchain.json and scripts/pdd-install-verus.sh are used.",
+  "root": "../..",
+  "name": "quota-verified",
+  "crate_dir": "crates/quota-verified",
+  "lockfile": "Cargo.lock",
+  "mutants_dir": "docs/pdd/mutants",
+  "intent_glob": "docs/pdd/INTENT-*.md",
+  "tcb_doc": "docs/proofs/tcb-axioms.md",
+  "s2c_config": "docs/pdd/s2c-wrappers.json",
+  "min_verified": 12
+}

@@ -1,0 +1,82 @@
+{
+  "_comment": "pdd-s2c-guard config for the quota-guard example. Wrapper paths are relative to `root` (relative to this file). Each forbidden pattern is a Python regex over the wrapper's production view (comments, literal text and test-only items removed) and must list snippets that --self-test proves it catches.",
+  "root": "../..",
+  "kernel_crate": "quota_verified",
+  "patterns": {
+    "budget-arithmetic": {
+      "why": "The free space, the floor and the quota are only handed to the kernel: comparing, adding or subtracting them by hand re-implements admits_write / plan_evictions (and `floor + incoming` overflows).",
+      "regex": "(?:\\b(?:free|floor|quota)\\w*\\b[\\s)]*(?:as\\s+[iu]\\d+[\\s)]*)?(?:[-+*/%](?!>)=?|[<>]=?|\\.\\s*(?:(?:checked|wrapping|saturating|overflowing|strict|unchecked)_)?(?:add|sub|mul|div|cmp|partial_cmp|min|max|clamp|lt|le|gt|ge|abs_diff)\\s*\\()|(?:(?<=\\s)[<>]=?|[-+*/%](?!>)=?|\\b(?:(?:checked|wrapping|saturating|overflowing|strict|unchecked)_)?(?:add|sub|mul|div|cmp|partial_cmp|min|max|clamp|lt|le|gt|ge|abs_diff)\\s*\\()\\s*[(&\\s]*(?:[iu]\\d+\\s*::\\s*(?:try_)?from\\s*\\(\\s*)?[(&\\s]*(?:\\w+\\s*\\.\\s*)*(?:free|floor|quota)\\w*\\b)",
+      "snippets": [
+        "free_disk - bytes",
+        "free_disk\n    .saturating_sub(self.floor_bytes)",
+        "(self.floor_bytes)\n+ bytes",
+        "bytes + self.floor_bytes",
+        "free_disk.checked_sub(bytes)",
+        "self.quota_bytes >= used",
+        "used <= self.quota_bytes",
+        "used.cmp(&self.quota_bytes)",
+        "u128::from(bytes) + u128::from(self.floor_bytes)",
+        "(self.quota_bytes as u128)\n< total"
+      ]
+    },
+    "running-total": {
+      "why": "A running byte total is how a hand-rolled eviction loop decides when to stop; the kernel owns that sum.",
+      "regex": "\\b(?:used|kept|total|remaining|stored)\\w*\\s*(?::\\s*[iu]\\d+\\s*)?\\)*\\s*[-+*]?=(?![=>])",
+      "snippets": [
+        "{ let mut used = 0u64; used }",
+        "{ (used) += e.bytes; }",
+        "{ kept_bytes = kept_bytes + e.bytes; }",
+        "{ let mut total: u64 = 0; total }"
+      ]
+    },
+    "newest-first-scan": {
+      "why": "Scanning from the newest entry is the kernel's algorithm; the wrapper never walks the entries backwards.",
+      "regex": "\\b(?:rev|rposition|rfind|rfold|try_rfold|next_back|nth_back)\\s*\\)*\\s*\\(",
+      "snippets": [
+        "self.entries.iter().rev().position(f)",
+        "(Iterator::rev)\n(sizes.iter())",
+        "sizes.iter().rposition(|s| *s > 0)",
+        "it.next_back()"
+      ]
+    },
+    "evict-loop": {
+      "why": "The wrapper deletes exactly the `evict` oldest entries the kernel chose, in one drain; it never evicts one by one.",
+      "regex": "\\b(?:while|loop)\\b|\\bpop_(?:front|back)\\s*\\(|\\bretain(?:_mut)?\\s*\\(",
+      "snippets": [
+        "{ while let Some(e) = self.entries.pop_front() { drop(e); } }",
+        "{ loop { break; } }",
+        "self.entries.pop_front()",
+        "self.entries.retain(|e| e.bytes > 0)"
+      ]
+    }
+  },
+  "wrappers": {
+    "crates/quota-app/src/store.rs": {
+      "kernel_module": "quota",
+      "forbidden_patterns": [
+        "budget-arithmetic",
+        "running-total",
+        "newest-first-scan",
+        "evict-loop"
+      ],
+      "required_entries": [
+        [
+          "put",
+          "decide"
+        ],
+        [
+          "headroom",
+          "headroom"
+        ]
+      ],
+      "allowed_snippets": [
+        "quota::decide(free_disk, &sizes, bytes, self.quota_bytes, self.floor_bytes)",
+        "quota::headroom(free_disk, self.floor_bytes)",
+        "self.entries.drain(..evict).collect::<Vec<_>>()",
+        "Self { quota_bytes, floor_bytes, entries: VecDeque::new() }",
+        "self.entries.iter().map(|e| e.bytes).collect::<Vec<u64>>()",
+        "PutError::DiskFull"
+      ]
+    }
+  }
+}
