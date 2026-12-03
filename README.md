@@ -93,16 +93,23 @@ declared as data:
   - `overclaim` makes a theorem claim more than is true (`<=` → `<`, a wrong worked example). The
     proof must fail; otherwise the theorem was vacuous or the SMT encoding is not what you think.
 - **Verdicts**: only a Verus *verification error* is a kill. A compile error is `invalid` (you
-  tested a typo, not the spec); a solver that only hit its resource limit (`rlimit`) is `error`
-  — never a pseudo-kill; a run that still verifies is `survived`. The gate needs 100 % killed.
+  tested a typo, not the spec); a run that still verifies is `survived`. `error` means
+  inconclusive, never a pseudo-kill: a tool failure, a solver that only hit its resource limit
+  (`rlimit`), or a failure Verus does not attribute to a function. The gate needs 100 % killed.
 - **Witness attribution.** Verus checks the entire mutated crate under `--no-cheating`. Its
   per-function SMT results identify the declared witness by module and function name, including
   associated methods. A passing witness survives even when a different function fails. With no
   witness, a failure in any dependent module can kill the mutant. The pinned verifier rejects
   `--verify-module`, `--verify-only-module` and `--verify-function` with `--no-cheating`.
+  The pinned Verus records a failed function only for default-prover and nonlinear queries.
+  When a `by (bit_vector)` or `integer_ring` obligation fails inside the witness, the result
+  is `error` (inconclusive), not a kill and not a survivor. Name a witness whose own proof
+  uses the default prover, such as a caller-facing theorem that depends on that lemma.
 - **Compile validity.** The runner scans the changed source and checks the module graph. Before
   crediting a kill it also checks the erased program with the pinned rustc and the verifier
   distribution's `libvstd.rlib`. Verus can exit after a proof failure before its final Rust pass.
+  That check sees lint levels written in the source (`#![deny(...)]`). It does not read
+  Cargo's `[lints]` tables, `RUSTFLAGS` or Clippy, so `cargo clippy` stays a separate gate.
   A mixed error/timeout requires positive evidence for the named witness. An ambiguous timeout
   gets one whole-crate retry with a fresh solver per function at the original resource limit.
 - **Execution.** Fast mode snapshots the sources, reuses one isolated scratch tree per worker,
@@ -133,7 +140,8 @@ The example has 44 generated sites. The one survivor changes `free > floor` to
 `free >= floor` in the `headroom` contract. At equality both branches return zero. One
 recursive subtraction is ill-typed and the remaining 42 sites are killed.
 
-`--seeds A..B` includes both endpoints. The original `--seeds N` spelling means `1..N`.
+`--seeds A..B` includes both endpoints, unlike a Rust range, and `A..=B` means the same.
+The original `--seeds N` spelling means `1..N`.
 Each seed must verify the same item count as the baseline. The console reports the worst
 whole-crate SMT time and the failing Verus function paths. With `--module`, it also reports
 the selected module's worst SMT run time. Every seed still checks the entire crate.
@@ -198,7 +206,8 @@ python3 scripts/pdd-check.py --config examples/quota-guard/docs/pdd/pdd-kit.json
   --verify --mutations --seeds 1..20 --rlimit 2 --receipt pdd-receipt.md
 ```
 
-Expected: `12 verified, 0 errors`, `20/20 seeds`, `18/18 killed (exec 9, contract 6, overclaim 3; rlimit-only 0)`.
+Expected: `12 verified, 0 errors`, `20/20 seeds`,
+`18/18 killed (18 with a witness, exec 9, contract 6, overclaim 3; rlimit-only 0)`.
 
 ## Adopt it in an existing Rust repository (5 minutes)
 
@@ -248,13 +257,17 @@ Expected: `12 verified, 0 errors`, `20/20 seeds`, `18/18 killed (exec 9, contrac
    [GitHub workflow identity](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)
 
 For GitHub.com CI, the reusable workflow accepts `config_path`, `s2c_config_path`,
-`run_s2c`, `run_mutations`, `seeds`, `rlimit` and `jobs`. For a large corpus, set
-`mutation_lanes: '[1,2,3,4]'` to distribute the validated manifest over four hosted runners.
-The default uses one runner. GitHub's matrix index and size determine each disjoint lane.
-Each runner verifies the baseline and uploads its own receipt. The first runner performs the
-seed and wrapper checks. An overall pass requires all lanes. To reproduce a lane locally, add
-`--mutation-shard 2/4` to `--mutations`. The runner validates the entire manifest even for a
-partial lane.
+`run_s2c`, `run_mutations`, `seeds`, `rlimit`, `jobs`, `mutation_lanes` and `receipt_name`.
+For a large corpus, set `mutation_lanes: '[1,2,3,4]'` to distribute the validated manifest
+over four hosted runners. The default uses one runner. GitHub's matrix index and size
+determine each disjoint lane. Each runner verifies the baseline and uploads its own receipt
+as `<receipt_name>-<lane index>-<run attempt>`. The first runner performs the seed and wrapper
+checks. An overall pass requires all lanes. A lane beyond the number of mutants runs none and
+passes, so keep the lane count at or below the mutant count. When one workflow calls the
+reusable workflow more than once, give each call its own `receipt_name`. To reproduce a lane
+locally, add `--mutation-shard 2/4` to `--mutations`. The runner validates the entire manifest
+even for a partial lane. This repository's CI runs the example both on one runner and as three
+lanes. That checks the lane mechanics on hosted runners; it is not a speed measurement.
 
 ## Reference
 
@@ -264,7 +277,7 @@ partial lane.
 pdd-check.py [--config PATH] [--root DIR] [--self-test | --static-only]
              [--verify] [--mutations] [--verify-mode fast|full] [--jobs N]
              [--sweep] [--module MODULE] [--kinds spec,exec] [--out REPORT.md]
-             [--seeds FIRST..LAST] [--rlimit R] [--mutation-shard INDEX/TOTAL]
+             [--seeds N|FIRST..LAST|FIRST..=LAST] [--rlimit R] [--mutation-shard INDEX/TOTAL]
              [--receipt PATH] [--verus-bin PATH]
 ```
 
@@ -273,7 +286,7 @@ pdd-check.py [--config PATH] [--root DIR] [--self-test | --static-only]
 | 1 manifest lockstep | no (`--verify`: also `verus --version`) | `vstd` pin, `Cargo.lock` and `verus-toolchain.json` disagree, or the pin is loose / path / git |
 | 2 static anti-cheat | no | any `AC-*` rule above |
 | 3 verification (`--verify`, `--seeds N`) | yes | not `success`, not the entire crate, fewer than `min_verified`, any seed disagrees |
-| 4 mutation non-vacuity (`--mutations`) | yes | any mutant not `killed`, a stale/ambiguous mutant, or the unmutated crate does not verify |
+| 4 mutation non-vacuity (`--mutations`) | yes | any mutant not `killed` (`survived`, `invalid` or `error`), a stale/ambiguous mutant, or the unmutated crate does not verify |
 | 5 receipt (`--receipt`) | no | — (Markdown for `$GITHUB_STEP_SUMMARY` / PR comments) |
 
 Verus binary: `--verus-bin`, else `$PDD_VERUS_BIN`, else the installer. For mutation and sweep runs,

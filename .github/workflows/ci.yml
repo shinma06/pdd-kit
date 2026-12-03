@@ -3,8 +3,10 @@ name: CI
 # Self-check of pdd-kit on its own reference example (examples/quota-guard):
 #   checks  Verus-free half: both self-tests, the static gates, the S2C guard, and a plain
 #           cargo fmt / clippy / test with no Verus anywhere on the machine (the hybrid strategy).
-#   verus   pinned, SHA-256-verified Verus: full verification, mutation non-vacuity (100 % kill,
-#           0 rlimit-only), Z3 seed stability (1..20) and the PDD receipt as an artifact.
+#   verus   pinned, SHA-256-verified Verus through the reusable workflow: full verification,
+#           mutation non-vacuity (100 % kill, 0 rlimit-only), Z3 seed stability (1..20 at
+#           rlimit 2), the S2C guard and the PDD receipt as an artifact.
+#   verus-lanes  the same mutants as three disjoint lanes, one receipt per hosted runner.
 on:
   push:
     branches: [main]
@@ -66,3 +68,13 @@ jobs:
       config_path: examples/quota-guard/docs/pdd/pdd-kit.json
       seeds: "1..20"
       rlimit: "2"
+
+  # The same 18 mutants split over three hosted runners (6 + 6 + 6), each with its own receipt.
+  verus-lanes:
+    uses: ./.github/workflows/reusable-pdd-verus.yml
+    with:
+      config_path: examples/quota-guard/docs/pdd/pdd-kit.json
+      run_s2c: false
+      seeds: ""
+      mutation_lanes: "[1, 2, 3]"
+      receipt_name: pdd-receipt-lanes

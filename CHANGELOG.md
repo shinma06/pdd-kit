@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-03)
 
 - Keep `--no-cheating` on the complete baseline, each seed and every mutated crate. Attribute
   a named witness using Verus function results. Independently compile the erased program
@@ -13,6 +13,18 @@
   CI exercises seeds 1..20 at rlimit 2.
 - Add the SHA-pinned reusable GitHub.com workflow, optional disjoint mutation lanes and a
   ten-line caller template.
+
+### Fixed by the independent pre-release audit
+
+- A witness whose only failing obligation is `by (bit_vector)` or `integer_ring` was reported
+  as `survived` with "still verifies", because the pinned Verus records no failed function for
+  those queries. It is now `error` (inconclusive) with the location Verus reported. No verdict
+  became a kill through this change.
+- `--seeds A..=B` is accepted as an explicit inclusive range.
+- The sweep no longer proposes a unary `*` or `-` after a contract keyword as a binary operator.
+- The installer no longer pipes into `grep -q` under `pipefail` (ShellCheck SC2337).
+- The reusable workflow takes `receipt_name`, so two calls from one workflow run cannot collide
+  on an artifact name. CI also runs the example as three mutation lanes.
 
 ### Measured wall time
 

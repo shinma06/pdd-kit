@@ -32,6 +32,10 @@ on:
         description: Number of concurrent verifier processes
         type: number
         default: 2
+      receipt_name:
+        description: Artifact name prefix; set a distinct one for each call made from the same workflow run
+        type: string
+        default: pdd-receipt
 
 permissions:
   contents: read
@@ -113,6 +117,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: pdd-receipt-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          name: ${{ inputs.receipt_name }}-${{ strategy.job-index }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pdd-receipt.md
           if-no-files-found: ignore

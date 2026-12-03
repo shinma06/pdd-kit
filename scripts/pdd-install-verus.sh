@@ -127,7 +127,9 @@ if [[ ! -x "${VERUS_BIN}" ]]; then
 fi
 
 TOOLCHAIN="${RUSTC_VERSION}-${RUST_TARGET}"
-if ! rustup toolchain list | cut -d' ' -f1 | grep -Fqx "${TOOLCHAIN}"; then
+# Capture the list first: under pipefail, `grep -q` closing the pipe early can fail the pipeline.
+INSTALLED_TOOLCHAINS="$(rustup toolchain list | cut -d' ' -f1)"
+if ! grep -Fqx "${TOOLCHAIN}" <<<"${INSTALLED_TOOLCHAINS}"; then
     log "installing rustup toolchain ${TOOLCHAIN} (minimal; default toolchain untouched)"
     rustup toolchain install "${TOOLCHAIN}" --profile minimal --no-self-update >&2
 fi
