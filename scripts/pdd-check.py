@@ -836,6 +836,8 @@ class VerusRun:
     function_modules: dict[str, str] = dataclasses.field(default_factory=dict)
     module_smt_ms: dict[str, int] = dataclasses.field(default_factory=dict)
     slowest_function: tuple[int, str] = (0, "")  # microseconds, Rust def-path
+    # Primary span of every error that is not a resource limit: message, file, first line, last line.
+    failures: tuple[tuple[str, str, int, int], ...] = ()
 
 
 def parse_verus_json(stdout: str) -> dict | None:
@@ -876,6 +878,11 @@ def classify_run(rc: int, data: dict | None, stderr: str) -> VerusRun:
             diagnostics.append(diag)
     messages = [d["message"] for d in diagnostics]
     head = next(iter(messages), "" if rc == 0 else stderr.strip()[:200])
+    failures = tuple(
+        (d["message"], str(s["file_name"]).replace("\\", "/"), s["line_start"], s["line_end"])
+        for d in diagnostics if RLIMIT_MARK not in d["message"]
+        for s in d.get("spans") or []
+        if s.get("is_primary") and isinstance(s.get("line_start"), int) and isinstance(s.get("line_end"), int))
     vr = (data or {}).get("verification-results", {})
     times = (data or {}).get("times-ms", {})
     smt = times.get("smt", {})
@@ -894,7 +901,7 @@ def classify_run(rc: int, data: dict | None, stderr: str) -> VerusRun:
                    entire_crate=vr.get("is-verifying-entire-crate") is True,
                    functions=functions, resource_limited=any(RLIMIT_MARK in m for m in messages),
                    timeouts=tuple(timeout_function(d) for d in diagnostics if RLIMIT_MARK in d["message"]),
-                   function_modules=function_modules, slowest_function=slowest,
+                   function_modules=function_modules, slowest_function=slowest, failures=failures,
                    module_smt_ms={m["module"]: m["time"] for m in smt.get("smt-run-module-times", [])})
     if not vr or rc not in (0, 1):
         return run
@@ -1077,7 +1084,22 @@ def verdict_for(run: VerusRun) -> str:
     return {"verification-error": "killed", "verified": "survived", "compile-error": "invalid"}.get(run.outcome, "error")
 
 
-def judge(mutant: Mutant, run: VerusRun) -> MutantResult:
+def function_lines(text: str, name: str) -> tuple[int, int] | None:
+    """Source lines from the first `fn name` up to the line before the next `fn` item."""
+    toks = tokenize(text)
+    starts = [i for i in range(len(toks) - 1)
+              if toks[i].kind == "ident" and toks[i].text == "fn" and toks[i + 1].kind == "ident"]
+    for n, i in enumerate(starts):
+        if norm_ident(toks[i + 1]) == name:
+            first = toks[i].line
+            last = toks[starts[n + 1]].line - 1 if n + 1 < len(starts) else toks[-1].line
+            return first, max(first, last)
+    return None
+
+
+def judge(mutant: Mutant, run: VerusRun, text: str | None = None) -> MutantResult:
+    """`text` is the mutated source of `mutant.file`. It can only make a verdict more
+    cautious (see the unattributed-failure case); it is never evidence for a kill."""
     verdict = verdict_for(run)
     label = "crate"
     if mutant.witness:
@@ -1095,6 +1117,17 @@ def judge(mutant: Mutant, run: VerusRun) -> MutantResult:
                 verdict, run.headline = "invalid", f"missing or ambiguous SMT result for {module}::{mutant.witness}"
             elif run.functions[path]:
                 verdict, run.headline = "survived", f"{path} still verifies"
+                # Verus records a failed function for default-prover and nonlinear queries only.
+                # A `by (bit_vector)` or `integer_ring` obligation fails without one, so an error
+                # reported inside the witness contradicts its "success": neither verdict is proven.
+                lines = function_lines(text, mutant.witness) if text is not None and run.outcome == "verification-error" else None
+                inside = [f for f in run.failures if lines and f[1] == f"src/{mutant.file}"
+                          and f[2] <= lines[1] and f[3] >= lines[0]]
+                if inside:
+                    verdict = "error"
+                    run.headline = (f"inconclusive: Verus reported \"{inside[0][0]}\" at {inside[0][1]}:{inside[0][2]} inside "
+                                    f"{path} but recorded no failed function result (it does not attribute "
+                                    "`by (bit_vector)` or `integer_ring` obligations)")
             elif run.resource_limited and (None in run.timeouts or mutant.witness in run.timeouts):
                 verdict, run.headline = "error", f"cannot exclude resource exhaustion for {path}"
             elif run.outcome != "verification-error":
@@ -1203,12 +1236,12 @@ def run_mutations(verus: str, cfg: Config, mutants: list[Mutant], jobs: int,
                 extra = ["--multiple-errors", "0"] if mode == "fast" else []
                 if mode == "fast" and workers > 1:
                     extra.extend(["--num-threads", "1"])
-                result = judge(m, run_verus(verus, Path("src/lib.rs"), work, extra))
+                result = judge(m, run_verus(verus, Path("src/lib.rs"), work, extra), text)
                 if result.verdict == "error" and result.run.resource_limited:
                     # A fresh solver per function avoids pollution by earlier (mutated)
                     # obligations. Keep the original resource limit and all checks.
                     first = result.run
-                    result = judge(m, run_verus(verus, Path("src/lib.rs"), work, [*extra, "-V", "spinoff-all"]))
+                    result = judge(m, run_verus(verus, Path("src/lib.rs"), work, [*extra, "-V", "spinoff-all"]), text)
                     result.run.seconds += first.seconds
                     result.scope += ", fresh solver retry"
                 return confirm_compiles(result, compiler, work)
@@ -1271,6 +1304,9 @@ ITEM_START = {"#", "pub", "fn", "spec", "proof", "exec", "open", "closed", "broa
               "async", "static", "uninterp", "}", ";"}
 LOOP_CLAUSES = {"invariant", "invariant_except_break", "invariant_ensures", "decreases"}
 BOUNDARY_INT = re.compile(r"([012])(_?(?:u|i)(?:8|16|32|64|128|size))?")
+# An operator directly after one of these is unary (`requires *x <= 1`, `return -n`).
+NOT_AN_OPERAND = CLAUSES | LOOP_CLAUSES | {"return", "let", "move", "as", "if", "while", "match", "in", "else",
+                                           "break", "implies", "mut", "ref"}
 
 
 class SweepParser:
@@ -1343,7 +1379,7 @@ class SweepParser:
             return SWAPS[literal[1]] + (literal[2] or "")
         if tok.text in ("*", "-", "||", "&&", "<", ">"):
             left_operand = prev.kind in ("ident", "num", "char", "str") or prev.text in (")", "]", "}", "@", "?")
-            if not left_operand or prev.text in ("return", "let", "move", "as", "if", "while", "match"):
+            if not left_operand or prev.text in NOT_AN_OPERAND:
                 return None
             if i + 1 >= end or self.words[i + 1] in ("::", ",", ")", ";"):
                 return None
@@ -1467,9 +1503,9 @@ class SeedResult:
 def seed_range(value: str) -> range:
     if value == "0":  # backwards-compatible opt-out
         return range(0)
-    m = re.fullmatch(r"(?:(\d+)\.\.)?(\d+)", value)
+    m = re.fullmatch(r"(?:(\d+)\.\.=?)?(\d+)", value)
     if not m:
-        raise argparse.ArgumentTypeError("expected N or FIRST..LAST")
+        raise argparse.ArgumentTypeError("expected N, FIRST..LAST or FIRST..=LAST (both inclusive)")
     first, last = int(m[1] or 1), int(m[2])
     if not 0 <= first <= last <= 2**32 - 1:
         raise argparse.ArgumentTypeError("expected ascending unsigned 32-bit seeds")
@@ -2210,8 +2246,40 @@ class VerusClassificationTests(unittest.TestCase):
         self.assertEqual(judge(dataclasses.replace(m, witness="missing"), bad).verdict, "invalid")
         self.assertEqual(judge(dataclasses.replace(m, file="b.rs", witness="lemma"), bad).verdict, "killed")
 
+    def test_unattributed_failure_inside_the_witness_is_inconclusive(self) -> None:
+        # Verus records no failed function for `by (bit_vector)` / `integer_ring` obligations.
+        text = "verus! {\nproof fn other()\n{ }\n\npub proof fn lemma(v: u8)\n    by (bit_vector)\n    ensures v & 3 <= 1,\n{ }\n\nproof fn later()\n{ }\n}\n"
+        span = {"file_name": "src/a.rs", "line_start": 5, "line_end": 5, "is_primary": True}
+        stderr = json.dumps({"level": "error", "message": "bitvector ensures not satisfied", "code": None,
+                             "spans": [span, {**span, "line_start": 2, "line_end": 2, "is_primary": False}]})
+        run = classify_run(1, self.ok_json(errors=1), stderr)
+        self.assertEqual(run.failures, (("bitvector ensures not satisfied", "src/a.rs", 5, 5),))
+        self.assertEqual(function_lines(text, "lemma"), (5, 9))
+        self.assertIsNone(function_lines(text, "missing"))
+        run.functions = {"a::other": True, "a::lemma": True, "a::later": True}
+        run.function_modules = {path: "a" for path in run.functions}
+        m = Mutant("x", "a.rs", "0", "1", "overclaim", "test", "lemma")
+        result = judge(m, run, text)
+        self.assertEqual(result.verdict, "error")
+        self.assertIn("src/a.rs:5", result.run.headline)
+        self.assertIn("inconclusive", result.run.headline)
+        # The same diagnostic is no evidence about a neighbour, in another file, or without source.
+        for witness, file in (("other", "a.rs"), ("later", "a.rs")):
+            clean = judge(dataclasses.replace(m, witness=witness, file=file), run, text)
+            self.assertEqual((clean.verdict, clean.run.headline), ("survived", f"a::{witness} still verifies"))
+        run.functions["b::lemma"], run.function_modules["b::lemma"] = True, "b"
+        self.assertEqual(judge(dataclasses.replace(m, file="b.rs"), run, text).verdict, "survived")
+        self.assertEqual(judge(m, run).verdict, "survived")
+        # It never upgrades anything to a kill, and a recorded failure is still required for one.
+        run.functions["a::lemma"] = False
+        self.assertEqual(judge(m, run, text).verdict, "killed")
+
     def test_seed_range(self) -> None:
         self.assertEqual(list(seed_range("20")), list(seed_range("1..20")))
+        self.assertEqual(list(seed_range("3..=5")), [3, 4, 5])
+        for bad in ("..=5", "1..=", "1..==2", "1=..2"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                seed_range(bad)
         self.assertEqual(list(seed_range("0")), [])
         self.assertEqual(list(seed_range("0..2")), [0, 1, 2])
         for bad in ("3..1", "-1", "1.5", "1...2", "4294967296"):
@@ -2289,6 +2357,16 @@ mod tests { verus! { fn hidden() { 0 + 2 } } }
         sites = enumerate_sites("m.rs", source, {"exec"})
         self.assertEqual([m.find for m in sites], ["1u64", "0u8", "2u8", ">", "0", "/", "2u64"])
         self.assertTrue(all(m.site_function == "f" for m in sites))
+
+    def test_unary_operators_after_keywords_are_not_binary_sites(self) -> None:
+        source = """verus! {
+          fn f(x: &u64, n: i64) -> (r: i64)
+              requires *x <= 1, -n < 2,
+              ensures *x == 0 || r == n,
+          { if *x == 0 { n } else { -n } }
+        }"""
+        found = [m.find for m in enumerate_sites("m.rs", source, {"spec", "exec"})]
+        self.assertEqual(found, ["<=", "1", "<", "2", "==", "0", "||", "==", "==", "0"])
 
     def test_exact_offsets_with_repeated_tokens(self) -> None:
         src = "verus! { fn f() -> u32 { 1 + 1 } }"
@@ -2422,7 +2500,7 @@ def main() -> int:
     ap.add_argument("--static-only", action="store_true", help="manifest lockstep + anti-cheat only (the default)")
     ap.add_argument("--verify", action="store_true", help="also run Verus and check its version")
     ap.add_argument("--seeds", type=seed_range, default=range(0), metavar="FIRST..LAST",
-                    help="inclusive Z3 seed range, or N for 1..N (implies --verify)")
+                    help="inclusive Z3 seed range (FIRST..=LAST means the same), or N for 1..N (implies --verify)")
     ap.add_argument("--rlimit", type=float, help="positive Verus resource limit for each seed")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="concurrent verifier processes")
     ap.add_argument("--verify-mode", choices=("fast", "full"), default="fast",
