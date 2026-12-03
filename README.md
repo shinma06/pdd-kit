@@ -11,7 +11,7 @@ templates you can drop into any Cargo workspace.
 
 | Piece | What it does |
 | --- | --- |
-| [`scripts/pdd-check.py`](scripts/pdd-check.py) | Toolchain lockstep, a token-aware **anti-cheat** scan of the kernel crate, full `verus --no-cheating` verification with a verified-count floor, **declarative mutation testing** (exec, contract-weakening and over-claim mutants, scoped by `witness`), **Z3 multi-seed stability**, and a Markdown **PDD receipt**. |
+| [`scripts/pdd-check.py`](scripts/pdd-check.py) | Toolchain lockstep, a token-aware **anti-cheat** scan of the kernel crate, full `verus --no-cheating` verification with a verified-count floor, **declarative mutation testing** (exec, contract-weakening and over-claim mutants, attributed to `witness`), **Z3 multi-seed stability**, and a Markdown **PDD receipt**. |
 | [`scripts/pdd-s2c-guard.py`](scripts/pdd-s2c-guard.py) | **S2C = 0 wrapper purity guard**: each production wrapper must keep calling its verified kernel and must not re-grow a hand-rolled copy of the kernel's decision. Config-driven, with a self-test that proves every forbidden pattern. |
 | [`scripts/pdd-install-verus.sh`](scripts/pdd-install-verus.sh) + [`scripts/verus-toolchain.json`](scripts/verus-toolchain.json) | Installs the pinned Verus release (`0.2026.11.29.f823b28`, `vstd =0.0.0-2026-11-29-0413`) after a SHA-256 check, plus its rustc as a separate minimal rustup toolchain (your default toolchain is never touched). |
 | [`templates/`](templates) | `pdd-kit.json`, `s2c-wrappers.json`, `mutants.example.json`, `INTENT-TEMPLATE.md`, `tcb-axioms-template.md` and a drop-in GitHub Actions workflow. |
@@ -95,19 +95,68 @@ declared as data:
 - **Verdicts**: only a Verus *verification error* is a kill. A compile error is `invalid` (you
   tested a typo, not the spec); a solver that only hit its resource limit (`rlimit`) is `error`
   — never a pseudo-kill; a run that still verifies is `survived`. The gate needs 100 % killed.
-- **Witness scoping**: with a `witness` the mutant is judged by
-  `--verify-only-module <m> --verify-function <witness>` only (fast, and the mutant list documents
-  which theorem pins which intent). A witness that still verifies is `survived` — it is a claim,
-  and there is no silent fallback to "something else in the crate failed". Without a witness the
-  module is checked first and, if it still verifies, the whole crate decides under
-  `--no-cheating`. (Verus forbids `--verify-*` together with `--no-cheating`; a scoped run can
-  therefore only ever report a kill, while every baseline and every crate-level "survived" keeps
-  `--no-cheating`.)
-- All mutants run in parallel in isolated temporary copies; the working tree is never modified.
+- **Witness attribution.** Verus checks the entire mutated crate under `--no-cheating`. Its
+  per-function SMT results identify the declared witness by module and function name, including
+  associated methods. A passing witness survives even when a different function fails. With no
+  witness, a failure in any dependent module can kill the mutant. The pinned verifier rejects
+  `--verify-module`, `--verify-only-module` and `--verify-function` with `--no-cheating`.
+- **Compile validity.** The runner scans the changed source and checks the module graph. Before
+  crediting a kill it also checks the erased program with the pinned rustc and the verifier
+  distribution's `libvstd.rlib`. Verus can exit after a proof failure before its final Rust pass.
+  A mixed error/timeout requires positive evidence for the named witness. An ambiguous timeout
+  gets one whole-crate retry with a fresh solver per function at the original resource limit.
+- **Execution.** Fast mode snapshots the sources, reuses one isolated scratch tree per worker,
+  schedules mutations of larger files first, and limits nested solver parallelism. Full mode
+  starts from a fresh source tree and uses the verifier's default threading and error reporting.
+  `--verify-mode full` supplies a reference run for comparison. Both modes check all modules.
+  [Verus driver](https://github.com/verus-lang/verus/blob/f823b28/source/rust_verify/src/driver.rs) ·
+  [Verus function results](https://github.com/verus-lang/verus/blob/f823b28/source/rust_verify/src/main.rs)
 
-**Z3 seed stability.** `--seeds N` re-verifies the whole crate under
-`--smt-option smt.random_seed=1..N` and requires the same verified count every time. A proof that
-needs a lucky seed will break on an unrelated change.
+### Operator sweep and seed stability
+
+```bash
+config=examples/quota-guard/docs/pdd/pdd-kit.json
+python3 scripts/pdd-check.py --config "$config" --verify --mutations --verify-mode full
+python3 scripts/pdd-check.py --config "$config" --sweep --module quota --kinds spec,exec --out sweep.md
+python3 scripts/pdd-check.py --config "$config" --seeds 1..40 --rlimit 2 --jobs 4
+```
+
+The sweep changes one token at a time in spec bodies, executable bodies and function contracts.
+It flips comparison, arithmetic and Boolean operators and decimal boundary integers. It skips
+proof functions and blocks, assertions, loop invariants, decreases clauses, reveal statements,
+broadcast uses, comments, strings and test-only modules. The report identifies the source
+location, function, region and edited line for survivors, invalid mutants and tool errors.
+Survivors and invalid generated sites are findings for inspection. A verifier/tool error fails
+the sweep. A curated mutant must still be killed to pass `--mutations`.
+
+The example has 44 generated sites. The one survivor changes `free > floor` to
+`free >= floor` in the `headroom` contract. At equality both branches return zero. One
+recursive subtraction is ill-typed and the remaining 42 sites are killed.
+
+`--seeds A..B` includes both endpoints. The original `--seeds N` spelling means `1..N`.
+Each seed must verify the same item count as the baseline. The console reports the worst
+whole-crate SMT time and the failing Verus function paths. With `--module`, it also reports
+the selected module's worst SMT run time. Every seed still checks the entire crate.
+
+## Local mutation benchmark
+
+| Corpus | Verified items | Mutants | Full wall | Fast wall | Full / fast | Verdict mismatches |
+|---|---:|---:|---:|---:|---:|---:|
+| quota-guard | 12 | 18 | 2.397 s | 2.244 s | 1.07× | 0/18 |
+| Production kernel | 495 | 445 | 1411.7 s | 1210.3 s | 1.17× | 0/445 |
+
+Single-host Apple M5, 10 cores, 24 GiB, macOS arm64, pinned Verus release. These wall
+times include startup, static gates, baseline verification and all mutants. The example
+values are medians of five alternating pairs with 10 workers and console output. Each
+large-corpus run also wrote a receipt. Full used four verifier processes with default
+internal threading, and fast used ten single-threaded verifier processes. Both verified all 12 modules
+of the production kernel. Verdicts for all 463 mutant IDs also matched an independent copytree
+whole-crate runner and the previous CI receipts. No resource-only failure earned a kill.
+
+The observed cold single-host gain missed the 5× target. The legacy runner used verifier
+scope flags incompatible with the new requirement to keep `--no-cheating` on every run.
+These ratios compare the two whole-crate modes. Speedup over the legacy runner and hosted
+multi-runner speed remain unmeasured.
 
 ## S2C = 0: the wrapper purity guard
 
@@ -146,7 +195,7 @@ python3 scripts/pdd-s2c-guard.py --config examples/quota-guard/docs/pdd/pdd-kit.
 
 export PDD_VERUS_BIN="$(scripts/pdd-install-verus.sh)"   # pinned, SHA-256 verified
 python3 scripts/pdd-check.py --config examples/quota-guard/docs/pdd/pdd-kit.json \
-  --verify --mutations --seeds 20 --receipt pdd-receipt.md
+  --verify --mutations --seeds 1..20 --rlimit 2 --receipt pdd-receipt.md
 ```
 
 Expected: `12 verified, 0 errors`, `20/20 seeds`, `18/18 killed (exec 9, contract 6, overclaim 3; rlimit-only 0)`.
@@ -192,7 +241,20 @@ Expected: `12 verified, 0 errors`, `20/20 seeds`, `18/18 killed (exec 9, contrac
 5. **Guard the wrappers**: copy [`templates/s2c-wrappers.json`](templates/s2c-wrappers.json), list each
    production file that delegates to the kernel, and point `s2c_config` in `pdd-kit.json` at it.
 6. **CI**: copy [`templates/github-workflow-pdd-verus.yml`](templates/github-workflow-pdd-verus.yml)
-   to `.github/workflows/` and set `PDD_KIT`, `PDD_CONFIG`, `WORKSPACE`.
+   to `.github/workflows/` and set the caller-relative config paths. The template targets the
+   v1.0.0 reusable workflow. Once published, callers can pin its full commit SHA for an immutable
+   reference. The workflow checks out both the caller and the exact revision that supplies the kit.
+   It targets GitHub.com runners with the reusable workflow identity context.
+   [GitHub workflow identity](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)
+
+For GitHub.com CI, the reusable workflow accepts `config_path`, `s2c_config_path`,
+`run_s2c`, `run_mutations`, `seeds`, `rlimit` and `jobs`. For a large corpus, set
+`mutation_lanes: '[1,2,3,4]'` to distribute the validated manifest over four hosted runners.
+The default uses one runner. GitHub's matrix index and size determine each disjoint lane.
+Each runner verifies the baseline and uploads its own receipt. The first runner performs the
+seed and wrapper checks. An overall pass requires all lanes. To reproduce a lane locally, add
+`--mutation-shard 2/4` to `--mutations`. The runner validates the entire manifest even for a
+partial lane.
 
 ## Reference
 
@@ -200,7 +262,10 @@ Expected: `12 verified, 0 errors`, `20/20 seeds`, `18/18 killed (exec 9, contrac
 
 ```
 pdd-check.py [--config PATH] [--root DIR] [--self-test | --static-only]
-             [--verify] [--mutations] [--seeds N] [--receipt PATH] [--verus-bin PATH]
+             [--verify] [--mutations] [--verify-mode fast|full] [--jobs N]
+             [--sweep] [--module MODULE] [--kinds spec,exec] [--out REPORT.md]
+             [--seeds FIRST..LAST] [--rlimit R] [--mutation-shard INDEX/TOTAL]
+             [--receipt PATH] [--verus-bin PATH]
 ```
 
 | Gate | Needs Verus | Fails when |
@@ -211,7 +276,8 @@ pdd-check.py [--config PATH] [--root DIR] [--self-test | --static-only]
 | 4 mutation non-vacuity (`--mutations`) | yes | any mutant not `killed`, a stale/ambiguous mutant, or the unmutated crate does not verify |
 | 5 receipt (`--receipt`) | no | — (Markdown for `$GITHUB_STEP_SUMMARY` / PR comments) |
 
-Verus binary: `--verus-bin`, else `$PDD_VERUS_BIN`, else the installer. Config discovery:
+Verus binary: `--verus-bin`, else `$PDD_VERUS_BIN`, else the installer. For mutation and sweep runs,
+use the distribution executable alongside `libvstd.rlib` and install the manifest's rustc with rustup. Config discovery:
 `--config`, else `pdd-kit.json`, else `docs/pdd/pdd-kit.json` under `--root` / the current
 directory. `--self-test` also checks the discovered project's kernel, lockstep and mutant files
 (or the bundled example when run inside this repository).
